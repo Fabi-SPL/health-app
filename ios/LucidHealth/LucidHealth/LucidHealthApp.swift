@@ -133,6 +133,8 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         }
 
         notificationListener.start()
+        // A crossing of the home circle relaunches the app in the background; listening must start here.
+        HomeCircle.shared.start()
         return true
     }
 

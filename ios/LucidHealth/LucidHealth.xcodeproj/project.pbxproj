@@ -52,6 +52,7 @@
 		LHV00006 /* LiveRideV3View.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10006; };
 		LHV00015 /* ActivitiesV3View.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10015; };
 		LHV00016 /* WorkoutTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10016; };
+		LHV00099 /* HomeCircle.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10099; };
 		LHV00005 /* WindDownV3View.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10005; };
 		LHV00004 /* WakeV3Screen.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10004; };
 		LHV00003 /* InsightsV3View.swift in Sources */ = {isa = PBXBuildFile; fileRef = LHV10003; };
@@ -197,6 +198,7 @@
 		LHV10006 /* LiveRideV3View.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRideV3View.swift; sourceTree = "<group>"; };
 		LHV10015 /* ActivitiesV3View.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivitiesV3View.swift; sourceTree = "<group>"; };
 		LHV10016 /* WorkoutTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services/WorkoutTracker.swift; sourceTree = "<group>"; };
+		LHV10099 /* HomeCircle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services/HomeCircle.swift; sourceTree = "<group>"; };
 		LHV10005 /* WindDownV3View.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindDownV3View.swift; sourceTree = "<group>"; };
 		LHV10004 /* WakeV3Screen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WakeV3Screen.swift; sourceTree = "<group>"; };
 		LHV10003 /* InsightsV3View.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsightsV3View.swift; sourceTree = "<group>"; };
@@ -305,6 +307,7 @@
 				LH100004 /* WhoopProtocol.swift */,
 				LH100005 /* SupabaseClient.swift */,
 				LHV10016 /* WorkoutTracker.swift */,
+				LHV10099 /* HomeCircle.swift */,
 				LH100006 /* HealthEngine.swift */,
 				LH10000C /* HRVEngine.swift */,
 				LH10000D /* SleepEngine.swift */,
@@ -592,6 +595,7 @@
 				LHV00006 /* LiveRideV3View.swift in Sources */,
 				LHV00015 /* ActivitiesV3View.swift in Sources */,
 				LHV00016 /* WorkoutTracker.swift in Sources */,
+				LHV00099 /* HomeCircle.swift in Sources */,
 				LHV00005 /* WindDownV3View.swift in Sources */,
 				LHV00004 /* WakeV3Screen.swift in Sources */,
 				LHV00003 /* InsightsV3View.swift in Sources */,

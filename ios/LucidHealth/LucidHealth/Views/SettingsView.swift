@@ -35,6 +35,7 @@ struct SettingsView: View {
                     // Opt-in experiments. Discord and high-frequency broadcast share one card.
                     staggered(5) { SettingsGroupLabel(title: "Labs", icon: "flask.fill") }
                     staggered(6) { BroadcastCard() }
+                    staggered(6) { HomeCircleCard() }
 
                     // Strap and data plumbing: the "is the hardware working" instruments.
                     staggered(7) { SettingsGroupLabel(title: "Diagnostics", icon: "stethoscope") }
@@ -1232,5 +1233,83 @@ private struct PersonalizationCard: View {
     private func formatWeight(_ v: Double) -> String {
         // 1 decimal for non-integer, no decimal for whole numbers (76.0 -> "76")
         v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
+    }
+}
+
+// MARK: - Home circle
+// Tells keled-home on his PC only "left" or "back". Where home is stays in this phone's Keychain.
+
+private struct HomeCircleCard: View {
+    @ObservedObject private var home = HomeCircle.shared
+
+    private var locationLine: (String, Color) {
+        switch home.authStatus {
+        case .authorizedAlways: return ("Location: Always", V3.green)
+        case .authorizedWhenInUse: return ("Location: While Using, needs Always", V3.amber)
+        case .denied, .restricted: return ("Location is off for Lucid Health", V3.red)
+        default: return ("Location not asked yet", V3.t2)
+        }
+    }
+
+    private var lastLine: String {
+        guard let r = home.lastReport else { return "No crossing yet" }
+        let word = r.kind == "left" ? "Left" : "Back"
+        let tail = r.delivered ? ", your PC has it" : (home.pendingCount > 0 ? ", waiting to send" : "")
+        return "\(word) at \(V3Format.hhmm(r.at))" + tail
+    }
+
+    private var homeLine: String {
+        guard let d = home.homeSetAt else { return "Home not set" }
+        return "Home set \(d.formatted(date: .abbreviated, time: .omitted)), \(Int(HomeCircle.radius)) m circle"
+    }
+
+    var body: some View {
+        V3Card {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Home circle").font(V3Font.text(20, .bold)).tracking(-0.6).foregroundStyle(V3.t1)
+                Spacer()
+                SettingsChip(text: home.homeSetAt == nil ? "Off" : "On", color: home.homeSetAt == nil ? V3.t3 : V3.green)
+            }
+            Text("Tells your PC only when you leave or come back. Where home is stays on this phone.")
+                .font(V3Font.text(13))
+                .foregroundStyle(V3.t2)
+                .padding(.top, 4)
+
+            SettingsRule().padding(.top, 14)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(home.linkHost.map { "Linked to \($0)" } ?? "Not linked to your PC yet")
+                Text(locationLine.0).foregroundStyle(locationLine.1)
+                Text(homeLine)
+                Text(lastLine)
+                if let p = home.problem { Text(p).foregroundStyle(V3.red) }
+            }
+            .font(V3Font.text(13))
+            .foregroundStyle(V3.t2)
+            .padding(.top, 12)
+
+            VStack(spacing: 10) {
+                PasteButton(payloadType: String.self) { strings in
+                    guard let s = strings.first else { return }
+                    Task { @MainActor in HomeCircle.shared.link(from: s) }
+                }
+                .buttonBorderShape(.capsule)
+                if home.authStatus != .authorizedAlways {
+                    V3Button(title: home.authStatus == .denied ? "Open Settings" : "Allow location: Always", symbol: "location.fill", secondary: true) {
+                        home.requestAlways()
+                    }
+                }
+                V3Button(title: home.busy ? "Finding you" : (home.homeSetAt == nil ? "Set home here" : "Move home here"), symbol: "house.fill") {
+                    Task { await home.setHomeHere() }
+                }
+                .disabled(home.busy || home.linkHost == nil)
+                .opacity(home.busy || home.linkHost == nil ? 0.5 : 1)
+                if home.pendingCount > 0 {
+                    V3Button(title: "Send now", symbol: "arrow.up.circle", secondary: true) {
+                        Task { await home.flush() }
+                    }
+                }
+            }
+            .padding(.top, 14)
+        }
     }
 }
