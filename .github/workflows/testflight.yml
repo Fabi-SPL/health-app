@@ -159,8 +159,13 @@ jobs:
         run: |
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           BUILD_INFO=ios/LucidHealth/LucidHealth/BuildInfo.swift
-          sed -i '' "s|static let commitHash: String = \"local-dev\"|static let commitHash: String = \"${GITHUB_SHA}\"|" "$BUILD_INFO"
-          sed -i '' "s|static let buildDate:  String = \"unknown\"|static let buildDate:  String = \"${BUILD_DATE}\"|" "$BUILD_INFO"
+          # Match any spacing and keep the file's own: BuildInfo.swift lines its columns up.
+          sed -i '' "s|\(static let commitHash:[[:space:]]*String[[:space:]]*=[[:space:]]*\)\"local-dev\"|\1\"${GITHUB_SHA}\"|" "$BUILD_INFO"
+          sed -i '' "s|\(static let buildDate:[[:space:]]*String[[:space:]]*=[[:space:]]*\)\"unknown\"|\1\"${BUILD_DATE}\"|" "$BUILD_INFO"
+          # A build that cannot say which commit it is stops here instead of shipping as local-dev.
+          grep -q "static let commitHash:.*\"${GITHUB_SHA}\"" "$BUILD_INFO" || { echo "::error::BuildInfo.swift commitHash was not stamped"; exit 1; }
+          grep -q "static let buildDate:.*\"${BUILD_DATE}\"" "$BUILD_INFO" || { echo "::error::BuildInfo.swift buildDate was not stamped"; exit 1; }
+          grep -n -E "static let (commitHash|buildDate)" "$BUILD_INFO"
 
       # The team ID lives in a secret, not in the repo - this repo is public.
       - name: Stamp team ID into ExportOptions.plist
