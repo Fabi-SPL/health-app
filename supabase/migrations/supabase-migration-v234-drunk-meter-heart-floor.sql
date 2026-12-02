@@ -1,6 +1,6 @@
 -- v234: the drunk meter reads his heart-rate floor against his own sober evenings.
 --
--- Why: drunk_now (v148) never produced a correct live reading on any of 7 drinking evenings (10-10..10-31).
+-- Why: drunk_now (v148) never produced a correct live reading on any of 7 drinking evenings.
 --   1. Gate bug: it opened on alcohol_flags.flag_date = today, but set_drinking_tonight dates the flag
 --      night_of(now()) = tomorrow, so drinking evenings read "sober" until midnight.
 --   2. Wrong signal: awake RMSSD carries no alcohol signal in his data (residual vs a sober HR fit is not

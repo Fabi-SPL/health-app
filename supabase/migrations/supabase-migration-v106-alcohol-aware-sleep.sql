@@ -60,9 +60,9 @@ BEGIN
 
   -- AND logic: BOTH HR-elevation AND HRV-suppression must be present.
   -- Calibrated from Fabi's 7-day comparison:
-  --   May 23 (drunk):   avg_hr 104, avg_hrv 51  → both fire → ALCOHOL ✓
-  --   May 22 (sober):   avg_hr  63, avg_hrv 89  → neither fires → sober ✓
-  --   May 19 (sober):   avg_hr  71, avg_hrv 55  → HR gate kills it → sober ✓
+  --   night A (drunk):  avg_hr 104, avg_hrv 51  → both fire → ALCOHOL ✓
+  --   night B (sober):  avg_hr  63, avg_hrv 89  → neither fires → sober ✓
+  --   night C (sober):  avg_hr  71, avg_hrv 55  → HR gate kills it → sober ✓
   RETURN evening_hr > 85 AND evening_hrv < 60;
 END;
 $function$;

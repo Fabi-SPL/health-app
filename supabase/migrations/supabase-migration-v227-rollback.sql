@@ -100,7 +100,7 @@ BEGIN
   -- STABLE. Under 15 min of that means there is no real sleep in the window -> emit nothing
   -- rather than manufacture one from the awake evening.
   -- v226: drinking nights too. The gate is relative to the night's own floor, so raised HR does not
-  -- trip it: all five drinking nights 09-12..10-25 hold a calm block of 22-52 min.
+  -- trip it: all five drinking nights on record hold a calm block of 22-52 min.
   IF true THEN
     WITH mb AS (
       SELECT date_trunc('minute', recorded_at) AS m,
@@ -358,7 +358,7 @@ BEGIN
            END AS moving,
            COALESCE(im.imu_n >= 20 AND im.imu_move_avg >= 0.15, false) AS moving_hard,
            -- v207: alcohol holds sleeping HR up early in the night and lets it fall as it clears. Against the whole
-           -- night's floor the early minutes read as floor+14 = awake (2026-10-11: 61 of 70 awake minutes). On a drinking night
+           -- night's floor the early minutes read as floor+14 = awake (61 of 70 awake minutes on a flagged night). On a drinking night
            -- the floor is the lowest smoothed HR within +/- alc_floor_min minutes, never below the night's floor.
            -- Sober nights keep the night's floor exactly.
            CASE WHEN is_alcohol

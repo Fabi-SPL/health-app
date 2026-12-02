@@ -655,7 +655,7 @@ class HealthEngine: ObservableObject {
                 // v106 fix: was `r > 0` — but 0 is a valid recovery score (alcohol
                 // night, total burnout etc.). NULL is the "no data" case, and `if let`
                 // already rejects nil. Treating 0 as no-data made the app show
-                // yesterday's 75 on the May 23 drunk night when server had 0.
+                // yesterday's 75 on a drunk night when server had 0.
                 if let r = scores["recovery"], r >= 0, !isFallback {
                     self.recoveryScore = round(r)
                     if r >= 67 { self.recoveryLabel = "Green" }

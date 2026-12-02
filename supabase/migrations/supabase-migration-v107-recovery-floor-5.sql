@@ -5,7 +5,7 @@
 -- Problem: On the worst nights (alcohol, illness, deep burnout) v103's
 -- contrast stretch crushes the raw score below 0, clamps to 0. The literal
 -- "0" reads as "the app is broken" rather than "your body is wrecked" —
--- Fabi flagged this UX issue on the 2026-05-23 drunk night.
+-- a confusing read on exactly the nights the score matters most.
 --
 -- Fix: Replace the GREATEST(0, ...) clamp in both compute_recovery_score
 -- paths with GREATEST(5, ...). Math unchanged for everything above 5.

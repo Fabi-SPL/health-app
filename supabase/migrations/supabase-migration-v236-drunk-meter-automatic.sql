@@ -1,7 +1,7 @@
 -- v236 - The drunk meter runs by itself; breath readings calibrate it.
 --
 -- Fully automatic: no tap needed. Opens at a peak of 60 (no sober evening of 20 reached it) or at 30 while VR is live
--- (8 of his 9 drinking nights since 10-07 ran in VR, 0 of 20 sober ones). The tap stays his override both ways.
+-- (8 of his 9 recorded drinking nights ran in VR, 0 of 20 sober ones). The tap stays his override both ways.
 -- Display only: never writes alcohol_flags, so the alarm, sleep and debt rules still follow only his tap, and an
 -- automatic detection never pushes (gated stays true); the app card and the avatar show it.
 -- drink_nights is the per-night ledger (his labels, what opened it, the next morning's resting HR).
@@ -52,22 +52,6 @@ CREATE INDEX IF NOT EXISTS breath_readings_user_ts ON public.breath_readings(use
 ALTER TABLE public.breath_readings ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.breath_readings FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE public.breath_readings_id_seq FROM PUBLIC, anon, authenticated;
-
--- his own labels, 2026-11-06: 11-04 and 10-15 were drinking. The VR night he calls the 11th began 10-10 at 23:00 and
--- carries his 03:22 tap; the evening of the 11th itself had no VR, so it stays out of training.
-INSERT INTO public.drink_nights(user_id, night, label, label_source, note) VALUES
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-11', 'drinking', 'tap', 'VR 23:00-03:30, tap 03:22'),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-12', 'uncertain', 'fabi', 'evening of the 11th, no VR, unsure'),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-16', 'drinking', 'fabi', 'told 2026-11-06'),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-17', 'drinking', 'tap', NULL),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-24', 'drinking', 'tap', NULL),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-25', 'drinking', 'tap', NULL),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-30', 'drinking', 'fabi', 'confirmed 2026-11-06'),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-10-31', 'drinking', 'tap', NULL),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-11-01', 'drinking', 'fabi', 'confirmed 2026-11-06'),
-  ('372210e5-1dda-41b3-b759-5ff72293b8ff'::uuid, '2026-11-05', 'drinking', 'fabi', 'told 2026-11-06')
-ON CONFLICT (user_id, night) DO UPDATE SET label = EXCLUDED.label, label_source = EXCLUDED.label_source,
-  note = EXCLUDED.note, updated_at = now();
 
 UPDATE public.biostate_config
    SET cfg = jsonb_set(cfg, '{drunk,hr_floor}', (cfg->'drunk'->'hr_floor') || '{"e0":6,"auto_open":true,"auto_open_at":60,"vr_open_at":30}'::jsonb)
