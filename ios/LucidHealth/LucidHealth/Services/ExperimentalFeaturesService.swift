@@ -593,6 +593,9 @@ final class ExperimentalFeaturesService {
         var sleep_stage: String?
         var activity_state: String?
         var reason: String?
+        var status: String?
+        var promille_basis: String?
+        var note: String?
     }
 
     struct RespReading: Codable {

@@ -927,7 +927,10 @@ struct WakeScreen: View {
     private var night: BoardNight { store.night }
 
     private var window: (start: Date, end: Date)? {
-        if let s = engine.sleepStartTime, let f = fireDate, f > s { return (s, f) }
+        if let f = fireDate {
+            if let s = night.start, f > s, f.timeIntervalSince(s) <= 18 * 3600 { return (s, f) }
+            if let s = engine.sleepStartTime, f > s { return (s, f) }
+        }
         if let s = night.start, let e = night.end, e > s { return (s, e) }
         return nil
     }

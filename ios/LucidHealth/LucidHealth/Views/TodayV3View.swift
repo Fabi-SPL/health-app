@@ -345,7 +345,7 @@ extension TodayV3Screen {
             sleepCard
             foodLine
             caffeineCard
-            tonightCard(showDrinking: true)
+            tonightCard(showDrinking: false)
             alarmCard
         }
     }
@@ -366,7 +366,7 @@ extension TodayV3Screen {
             eveningCallout
             descentCard
             caffeineCard
-            tonightCard(showDrinking: true)
+            tonightCard(showDrinking: false)
             alarmCard
         }
     }

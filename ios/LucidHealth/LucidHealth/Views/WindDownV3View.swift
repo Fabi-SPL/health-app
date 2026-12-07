@@ -148,7 +148,6 @@ struct WindDownV3View: View {
 
     private var footer: some View {
         VStack(spacing: 10) {
-            drinkingCard
             V3Button(title: "Breathe", symbol: "wind") {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showDrill = true

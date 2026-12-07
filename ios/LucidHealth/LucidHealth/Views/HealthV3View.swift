@@ -755,20 +755,32 @@ private extension HealthV3View {
     func drunkRow(_ d: ExperimentalFeaturesService.DrunkReading?) -> some View {
         let label = (d?.label ?? "").replacingOccurrences(of: "_", with: " ")
         let conf = d?.confidence ?? 0
+        let status = d?.status ?? ""
+        let isCalm = label.lowercased() == "sober" || label.lowercased() == "baseline" || status == "none"
         var name = healthSentence(label)
         if label.isEmpty { name = store.biostateLoaded ? "No reading" : "Loading" }
-        return HStack(spacing: 12) {
-            V3IconWell(symbol: "wineglass", color: V3.kcal, size: 32)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(name).font(V3Font.text(15, .semibold)).foregroundStyle(V3.t1)
-                if !label.isEmpty {
-                    HStack(spacing: 8) {
-                        V3Bar(fraction: conf, color: label.lowercased() == "sober" ? V3.green : V3.amber)
-                        Text(healthSure(conf)).font(V3Font.text(12)).foregroundStyle(V3.t2).fixedSize()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                V3IconWell(symbol: status == "illness_confounded" ? "heart.text.square" : "waveform.path.ecg",
+                           color: isCalm ? V3.green : V3.kcal, size: 32)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(name).font(V3Font.text(15, .semibold)).foregroundStyle(V3.t1)
+                    if !label.isEmpty {
+                        HStack(spacing: 8) {
+                            V3Bar(fraction: conf, color: isCalm ? V3.green : V3.amber)
+                            Text(healthSure(conf)).font(V3Font.text(12)).foregroundStyle(V3.t2).fixedSize()
+                        }
                     }
                 }
+                if label.isEmpty { Spacer(minLength: 8) } else { wrongChip("drunk") }
             }
-            if label.isEmpty { Spacer(minLength: 8) } else { wrongChip("drunk") }
+            if let note = d?.note, !note.isEmpty, !isCalm {
+                Text(note)
+                    .font(V3Font.text(12))
+                    .foregroundStyle(V3.t2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 44)
+            }
         }
     }
 

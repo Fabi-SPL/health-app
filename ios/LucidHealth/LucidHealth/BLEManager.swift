@@ -5628,7 +5628,12 @@ extension BLEManager: CBPeripheralDelegate {
             // gated" from "no packets ever".
             DispatchQueue.main.async { self.totalType49PacketsSeen += 1 }
 
-            if !isDownloadingHistory, let tempC = WhoopProtocol.parseRealtimeTemperature(data: packet.data), acceptSkinTemp(tempC) {
+            // v250: cmd 1/2/3 on type-49 are history start/end/complete metadata frames whose
+            // bytes [4..9] hold a counter near 0x320000 (~32.77), not skin temperature.
+            if !isDownloadingHistory,
+               packet.cmd != 1 && packet.cmd != 2 && packet.cmd != 3,
+               let tempC = WhoopProtocol.parseRealtimeTemperature(data: packet.data),
+               acceptSkinTemp(tempC) {
                 let hex = packet.data.map { String(format: "%02X", $0) }.joined(separator: " ")
                 LucidLog.log("BLE", "Type-49 temp parsed: \(String(format: "%.2f", tempC))°C from \(packet.data.count) bytes")
                 DispatchQueue.main.async {

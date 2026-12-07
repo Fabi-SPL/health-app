@@ -10,6 +10,7 @@ struct InsightsV3View: View {
     @State private var plan: TonightPlan? = nil
     @State private var loaded = false
     @State private var showAlerts = false
+    @State private var selectedNight: InsightsAlcoholNight? = nil
     @Environment(\.scenePhase) private var scenePhase
 
     private static let ranges: [String] = ["7 days", "30 days", "90 days"]
@@ -43,6 +44,17 @@ struct InsightsV3View: View {
         }
         .sheet(isPresented: $showAlerts) {
             InsightsAlertsSheet(alerts: alerts)
+        }
+        .sheet(item: $selectedNight) { night in
+            InsightsNightSheet(night: night) { kind in
+                Task {
+                    let ok = await InsightsLoader.submitCorrection(eveningISO: night.eveningISO, kind: kind)
+                    if ok {
+                        await load()
+                    }
+                    await MainActor.run { selectedNight = nil }
+                }
+            }
         }
         .lucidRendered(.insights)
     }
@@ -101,11 +113,31 @@ struct InsightsV3View: View {
         for d in days { byDay[d.dayNumber] = d }
         var out: [InsightsAlcoholNight] = []
         for i in 0..<7 {
-            let day = end - 6 + i
-            let row = byDay[day]
-            out.append(InsightsAlcoholNight(id: i, letter: InsightsCal.letter(day),
-                                            drinks: row?.drinks,
-                                            confidence: InsightsMath.confidence(row?.confidence)))
+            let wakeDay = end - 6 + i
+            let eveDay = wakeDay - 1
+            let row = byDay[wakeDay]
+            out.append(InsightsAlcoholNight(
+                id: i,
+                wakeDay: wakeDay,
+                eveningDay: eveDay,
+                eveningISO: InsightsCal.iso(eveDay),
+                letter: InsightsCal.letter(eveDay),
+                spanLabel: "\(InsightsCal.shortWeekday(eveDay)) \u{2192} \(InsightsCal.shortWeekday(wakeDay))",
+                dateLabel: "\(InsightsCal.label(eveDay)) \u{2192} \(InsightsCal.label(wakeDay))",
+                drinks: row?.drinks,
+                bandLo: row?.bandLo,
+                bandHi: row?.bandHi,
+                verdict: row?.verdict,
+                confidenceLabel: row?.confidence,
+                confidence: InsightsMath.confidence(row?.confidence),
+                deviationSigma: row?.deviationSigma,
+                reasonLine: row?.reasonLine,
+                rhr: row?.rhr,
+                hrv: row?.hrv,
+                pAlcohol: row?.pAlcohol,
+                pIllness: row?.pIllness,
+                pLate: row?.pLate
+            ))
         }
         return out
     }
@@ -135,8 +167,24 @@ struct InsightsV3View: View {
     }
 
     private func alcoholRight(_ nights: [InsightsAlcoholNight]) -> String? {
-        guard let last = nights.last, let d = last.drinks else { return nil }
-        return InsightsMath.drinksText(d) + " last night"
+        guard let last = nights.last else { return nil }
+        switch last.verdict ?? "" {
+        case "breath_confirmed", "label_confirmed_alcohol", "off_baseline_likely_alcohol":
+            if let lo = last.bandLo, let hi = last.bandHi { return "\(lo)\u{2013}\(hi) est · last night" }
+            if let d = last.drinks { return InsightsMath.drinksText(d) + " est · last night" }
+            return "Likely alcohol"
+        case "label_confirmed_illness", "off_baseline_likely_illness":
+            return "Likely illness"
+        case "off_baseline_ambiguous":
+            return "Off baseline · unsure"
+        case "label_confirmed_sober_off_baseline":
+            return "Sober · off baseline"
+        case "normal":
+            return "On baseline"
+        default:
+            if let d = last.drinks { return InsightsMath.drinksText(d) + " last night" }
+            return nil
+        }
     }
 
     // MARK: Cards
@@ -220,19 +268,21 @@ struct InsightsV3View: View {
     @ViewBuilder
     private var alcoholCard: some View {
         let nights = alcoholNights
-        let anyKnown = nights.contains { (n: InsightsAlcoholNight) -> Bool in n.drinks != nil }
+        let anyKnown = nights.contains { (n: InsightsAlcoholNight) -> Bool in
+            n.drinks != nil || (n.verdict != nil && n.verdict != "normal")
+        }
         let right: String? = alcoholRight(nights)
         V3Card {
-            V3CardHeader(icon: "wineglass", iconColor: V3.kcal, title: "Alcohol, per night", trailing: right)
-            if anyKnown {
-                InsightsAlcoholRow(nights: nights)
-                Text("Bigger is more drinks, brighter is more sure.")
-                    .font(V3Font.text(12))
-                    .foregroundStyle(V3.t2)
-                    .padding(.top, 8)
-            } else {
-                V3EmptyLine(text: "Tap Drinking tonight to log")
+            V3CardHeader(icon: "waveform.path.ecg", iconColor: V3.kcal, title: "Nightly strain, by evening", trailing: right)
+            InsightsAlcoholRow(nights: nights) { night in
+                selectedNight = night
             }
+            Text(anyKnown
+                 ? "Evening start weekday · tap any night to see signals or correct."
+                 : "All 7 nights near baseline · tap any night for details.")
+                .font(V3Font.text(12))
+                .foregroundStyle(V3.t2)
+                .padding(.top, 8)
         }
     }
 
@@ -272,10 +322,19 @@ private struct InsightsDay {
     let dayNumber: Int
     let recovery: Double?
     let hrv: Double?
+    let rhr: Double?
     let strain: Double?
     let sleepStart: Date?
     let drinks: Double?
+    let bandLo: Int?
+    let bandHi: Int?
     let confidence: String?
+    let verdict: String?
+    let deviationSigma: Double?
+    let reasonLine: String?
+    let pAlcohol: Double?
+    let pIllness: Double?
+    let pLate: Double?
 }
 
 private struct InsightsPoint: Identifiable {
@@ -304,9 +363,25 @@ private struct InsightsHRVDot {
 
 private struct InsightsAlcoholNight: Identifiable {
     let id: Int
+    let wakeDay: Int
+    let eveningDay: Int
+    let eveningISO: String
     let letter: String
+    let spanLabel: String
+    let dateLabel: String
     let drinks: Double?
+    let bandLo: Int?
+    let bandHi: Int?
+    let verdict: String?
+    let confidenceLabel: String?
     let confidence: Double
+    let deviationSigma: Double?
+    let reasonLine: String?
+    let rhr: Double?
+    let hrv: Double?
+    let pAlcohol: Double?
+    let pIllness: Double?
+    let pLate: Double?
 }
 
 private struct InsightsLine {
@@ -430,8 +505,12 @@ private enum InsightsCal {
         return f
     }()
 
+    static let shortDays: [String] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
     static func date(_ day: Int) -> Date { Date(timeIntervalSince1970: Double(day) * 86400) }
     static func letter(_ day: Int) -> String { letters[utc.component(.weekday, from: date(day)) - 1] }
+    static func shortWeekday(_ day: Int) -> String { shortDays[utc.component(.weekday, from: date(day)) - 1] }
+    static func iso(_ day: Int) -> String { InsightsLoader.dayFormatter.string(from: date(day)) }
     static func label(_ day: Int) -> String { dayLabel.string(from: date(day)) }
     static func shortDate(_ d: Date) -> String { localDay.string(from: d) }
     static func stamp(_ d: Date) -> String { localStamp.string(from: d) }
@@ -476,9 +555,9 @@ private enum InsightsLoader {
         return x
     }
 
-    static func fetchRows(select: String, limit: Int, token: String) async -> [[String: Any]]? {
+    static func fetchRows(table: String = "health_metrics", select: String, limit: Int, token: String) async -> [[String: Any]]? {
         let client = SupabaseClient.shared
-        let urlStr = "\(client.baseURL)/rest/v1/health_metrics?user_id=eq.\(client.userId)&select=\(select)&order=metric_date.desc&limit=\(limit)"
+        let urlStr = "\(client.baseURL)/rest/v1/\(table)?user_id=eq.\(client.userId)&select=\(select)&order=metric_date.desc&limit=\(limit)"
         guard let url = URL(string: urlStr) else { return nil }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -494,13 +573,38 @@ private enum InsightsLoader {
         }
     }
 
-    /// Newest `limit` days, oldest first. Falls back to the columns every row has if a newer column is missing.
+    static func submitCorrection(eveningISO: String, kind: String) async -> Bool {
+        let client = SupabaseClient.shared
+        do { try await client.ensureAuth() } catch { return false }
+        guard let token = client.accessToken,
+              let url = URL(string: "\(client.baseURL)/rest/v1/rpc/correct_night_label") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(client.anonKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = ["p_evening_date": eveningISO, "p_kind": kind]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            return code >= 200 && code < 300
+        } catch {
+            return false
+        }
+    }
+
+    /// Newest `limit` days, oldest first. Prefers v_insights_nights_v250 and falls back cleanly.
     static func fetchDays(limit: Int) async -> [InsightsDay] {
         let client = SupabaseClient.shared
         do { try await client.ensureAuth() } catch { return [] }
         guard let token = client.accessToken else { return [] }
-        let full = "metric_date,recovery_score,hrv_avg,strain_score,sleep_start,alcohol_drinks_est,alcohol_confidence"
-        var fetched = await fetchRows(select: full, limit: limit, token: token)
+        let v250Cols = "metric_date,recovery_score,hrv_avg,resting_hr,strain_score,sleep_start,alcohol_drinks_est,alcohol_confidence,v250_confidence,verdict,deviation_sigma,reason_line,drinks_band_lo,drinks_band_hi,p_alcohol,p_illness,p_arousal_late"
+        var fetched = await fetchRows(table: "v_insights_nights_v250", select: v250Cols, limit: limit, token: token)
+        if fetched == nil {
+            let full = "metric_date,recovery_score,hrv_avg,resting_hr,strain_score,sleep_start,alcohol_drinks_est,alcohol_confidence"
+            fetched = await fetchRows(select: full, limit: limit, token: token)
+        }
         if fetched == nil {
             fetched = await fetchRows(select: "metric_date,recovery_score,hrv_avg", limit: limit, token: token)
         }
@@ -512,10 +616,19 @@ private enum InsightsLoader {
                 dayNumber: Int((date.timeIntervalSince1970 / 86400).rounded()),
                 recovery: num(row, "recovery_score"),
                 hrv: positive(num(row, "hrv_avg")),
+                rhr: positive(num(row, "resting_hr")),
                 strain: positive(num(row, "strain_score")),
                 sleepStart: parseStamp(row["sleep_start"] as? String),
                 drinks: num(row, "alcohol_drinks_est"),
-                confidence: row["alcohol_confidence"] as? String
+                bandLo: num(row, "drinks_band_lo").map { Int($0.rounded()) },
+                bandHi: num(row, "drinks_band_hi").map { Int($0.rounded()) },
+                confidence: (row["v250_confidence"] as? String) ?? (row["alcohol_confidence"] as? String),
+                verdict: row["verdict"] as? String,
+                deviationSigma: num(row, "deviation_sigma"),
+                reasonLine: row["reason_line"] as? String,
+                pAlcohol: num(row, "p_alcohol"),
+                pIllness: num(row, "p_illness"),
+                pLate: num(row, "p_arousal_late")
             ))
         }
         out.sort { (a: InsightsDay, b: InsightsDay) -> Bool in a.dayNumber < b.dayNumber }
@@ -738,45 +851,157 @@ private struct InsightsHRVChart: View {
 
 private struct InsightsAlcoholRow: View {
     let nights: [InsightsAlcoholNight]
+    let onTap: (InsightsAlcoholNight) -> Void
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(nights) { (n: InsightsAlcoholNight) in
-                VStack(spacing: 6) {
-                    mark(n)
-                        .frame(height: 44)
-                    Text(n.letter)
-                        .font(V3Font.text(11))
-                        .foregroundStyle(V3.t3)
+                Button { onTap(n) } label: {
+                    VStack(spacing: 6) {
+                        mark(n)
+                            .frame(height: 44)
+                        Text(n.letter)
+                            .font(V3Font.text(11))
+                            .foregroundStyle(V3.t3)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.plain)
             }
         }
     }
 
     @ViewBuilder
     private func mark(_ n: InsightsAlcoholNight) -> some View {
-        if let d = n.drinks {
-            if d > 0 {
-                let size = min(40, 16 + CGFloat(d) * 8)
-                Circle()
-                    .fill(V3.kcal.opacity(n.confidence))
-                    .frame(width: size, height: size)
-                    .overlay(
-                        Text(InsightsMath.drinksText(d))
-                            .font(V3Font.num(12))
-                            .foregroundStyle(Color.black)
-                    )
-            } else {
-                Circle()
-                    .stroke(V3.kcal.opacity(n.confidence * 0.7), lineWidth: 2)
-                    .frame(width: 14, height: 14)
-            }
+        let v = n.verdict ?? ""
+        if v == "label_confirmed_illness" || v == "off_baseline_likely_illness" {
+            Circle()
+                .fill(V3.red.opacity(n.confidence * 0.25))
+                .overlay(Circle().stroke(V3.red, lineWidth: 2))
+                .frame(width: 28, height: 28)
+                .overlay(Text("!").font(V3Font.num(12)).foregroundStyle(V3.red))
+        } else if v == "off_baseline_ambiguous" || v == "label_confirmed_sober_off_baseline" {
+            Circle()
+                .fill(V3.amber.opacity(0.14))
+                .overlay(Circle().stroke(V3.amber, style: StrokeStyle(lineWidth: 1.8, dash: [3, 2])))
+                .frame(width: 24, height: 24)
+                .overlay(Text("?").font(V3Font.num(11)).foregroundStyle(V3.t1))
+        } else if let d = n.drinks, d > 0 {
+            let size = min(40, 18 + CGFloat(d) * 2.5)
+            Circle()
+                .fill(V3.kcal.opacity(n.confidence))
+                .frame(width: size, height: size)
+                .overlay(
+                    Text(v == "breath_confirmed" ? InsightsMath.drinksText(d) : "~" + InsightsMath.drinksText(d))
+                        .font(V3Font.num(10))
+                        .foregroundStyle(Color.black)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                )
         } else {
             Circle()
                 .fill(V3.track)
-                .frame(width: 5, height: 5)
+                .frame(width: 6, height: 6)
         }
+    }
+}
+
+private struct InsightsNightSheet: View {
+    let night: InsightsAlcoholNight
+    let onCorrect: (String) -> Void
+    @State private var saving = false
+
+    private var headline: String {
+        switch night.verdict ?? "" {
+        case "breath_confirmed": return "Breath-confirmed alcohol"
+        case "label_confirmed_alcohol": return "Confirmed alcohol"
+        case "off_baseline_likely_alcohol": return "Likely alcohol (unconfirmed)"
+        case "label_confirmed_illness": return "Marked sick"
+        case "off_baseline_likely_illness": return "Likely illness / recovery load"
+        case "off_baseline_ambiguous": return "Off baseline · unsure"
+        case "label_confirmed_sober_off_baseline": return "Sober · off baseline"
+        case "low_quality": return "Low signal quality"
+        default: return "On baseline"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            V3.sheet.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(night.spanLabel)
+                        .font(V3Font.text(13, .semibold))
+                        .foregroundStyle(V3.t2)
+                        .padding(.top, 24)
+                    Text(night.dateLabel)
+                        .font(.system(size: 26, weight: .bold))
+                        .tracking(-0.7)
+                        .foregroundStyle(V3.t1)
+                    V3Card {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(headline)
+                                .font(V3Font.text(16, .semibold))
+                                .foregroundStyle(V3.t1)
+                            if let line = night.reasonLine {
+                                Text(line)
+                                    .font(V3Font.text(13))
+                                    .foregroundStyle(V3.t2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let rhr = night.rhr, let hrv = night.hrv {
+                                HStack(spacing: 16) {
+                                    Text("RHR \(Int(rhr.rounded())) bpm").font(V3Font.num(12)).foregroundStyle(V3.t1)
+                                    Text("HRV \(String(format: "%.1f", hrv)) ms").font(V3Font.num(12)).foregroundStyle(V3.t1)
+                                    if let sig = night.deviationSigma {
+                                        Text(String(format: "%.1f\u{03C3}", sig)).font(V3Font.num(12)).foregroundStyle(V3.t2)
+                                    }
+                                }
+                                .padding(.top, 4)
+                            }
+                            if let pa = night.pAlcohol, let pi = night.pIllness, let pl = night.pLate {
+                                Text("Split: alcohol \(Int((pa * 100).rounded()))% · illness \(Int((pi * 100).rounded()))% · late/VR \(Int((pl * 100).rounded()))%")
+                                    .font(V3Font.text(11))
+                                    .foregroundStyle(V3.t3)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Text("Wrong read? One-tap correction trains your baseline.")
+                        .font(V3Font.text(12))
+                        .foregroundStyle(V3.t2)
+                        .padding(.top, 6)
+                    VStack(spacing: 8) {
+                        actionButton("Wasn't drinking (sober)", kind: "sober")
+                        actionButton("Sick / cold", kind: "sick")
+                        actionButton("Late night / VR (sober)", kind: "vr_late")
+                        actionButton("Unsure", kind: "unsure")
+                    }
+                    .disabled(saving)
+                    .opacity(saving ? 0.5 : 1)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 28)
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func actionButton(_ title: String, kind: String) -> some View {
+        Button {
+            saving = true
+            onCorrect(kind)
+        } label: {
+            Text(title)
+                .font(V3Font.text(14, .semibold))
+                .foregroundStyle(V3.t1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(V3.card2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 
