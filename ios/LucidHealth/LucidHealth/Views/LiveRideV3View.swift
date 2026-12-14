@@ -628,6 +628,7 @@ private struct SteadyZonePanel: View {
             #endif
         }
         .onDisappear { coach.stop() }
+        .lucidRendered(.liveRide)
     }
 
     private func tint(_ side: SteadySide) -> Color {
@@ -707,6 +708,7 @@ private struct SteadyZonePanel: View {
                 .font(V3Font.text(14, .semibold))
                 .foregroundStyle(V3.t2)
                 .fixedSize()
+                .tint(V3.green)
         }
         .buttonStyle(.bordered)
         .tint(V3.t2)
