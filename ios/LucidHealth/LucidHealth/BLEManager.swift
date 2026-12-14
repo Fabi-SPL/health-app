@@ -2444,6 +2444,15 @@ class BLEManager: NSObject, ObservableObject {
         p.writeValue(WhoopProtocol.runHapticsPacket(patternId: patternId), for: c, type: .withResponse)
     }
 
+    /// Steady-zone nudge: `count` soft pulses 1.4 s apart (the alarm's pattern 1, stopped after 0.5 s).
+    func cuePulses(_ count: Int) {
+        for i in 0..<max(1, min(count, 3)) {
+            let t = Double(i) * 1.4
+            bleQueue.asyncAfter(deadline: .now() + t) { self.sendHapticRaw(1) }
+            bleQueue.asyncAfter(deadline: .now() + t + 0.5) { self.forceStopHaptics() }
+        }
+    }
+
     /// Aggressive stop: sends CMD 122 three times + tries pattern 0 as "silence" fallback
     internal func forceStopHaptics() {
         guard let p = peripheral, let c = cmdToStrap else {
@@ -5460,6 +5469,7 @@ extension BLEManager: CBPeripheralDelegate {
 
                 // Feed HR to health engine (sleep stage + smart alarm + strain + body battery)
                 healthEngine.addHRReading(Int(reading.heartRate))
+                SteadyZoneCoach.shared.feed(Int(reading.heartRate), ble: self)
                 healthEngine.updateStrain(hr: Int(reading.heartRate))
                 healthEngine.updateBodyBattery(hr: Int(reading.heartRate))
 

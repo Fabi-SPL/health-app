@@ -16,6 +16,7 @@ struct LiveRideV3View: View {
     @Environment(\.scenePhase) private var scenePhase
 
     private var outdoor: Bool { tracker.isOutdoor(session.id) }
+    private var steady: Bool { session.typeKey.hasPrefix("cardio") || session.typeKey == "run" }
 
     var body: some View {
         ZStack {
@@ -106,6 +107,9 @@ struct LiveRideV3View: View {
             ScrollView {
                 VStack(spacing: 0) {
                     topRow
+                    if steady {
+                        SteadyZonePanel(sessionId: session.id).padding(.top, 14)
+                    }
                     clockBlock
                     heroBlock
                     statRow
@@ -434,5 +438,261 @@ private struct LiveRideFinishSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Steady zone: hold one heart-rate band for a cardio hour, with a soft strap nudge on drift.
+// Runs on the strap's 1 Hz readings on the BLE queue, so the nudges keep coming while a video app is in front.
+
+enum SteadySide { case warmup, below, inBand, above }
+
+final class SteadyZoneCoach: ObservableObject {
+    static let shared = SteadyZoneCoach()
+
+    struct Snapshot: Equatable {
+        var hr: Int? = nil
+        var side: SteadySide = .warmup
+        var inBandSec = 0
+        var elapsedSec = 0
+        var streakSec = 0
+        var bestSec = 0
+        var lastSampleAt: Date? = nil
+    }
+
+    static let width = 15
+    static let deadBand = 3.0, dwellSec = 20.0, cooldownSec = 90.0, smoothSec = 10.0
+
+    @Published private(set) var snap = Snapshot()
+    @Published private(set) var low: Int
+    @Published var buzz: Bool {
+        didSet {
+            UserDefaults.standard.set(buzz, forKey: "steady.buzz")
+            let v = buzz
+            q.async { self.buzzOn = v }
+        }
+    }
+    var high: Int { low + Self.width }
+
+    private let q = DispatchQueue(label: "lucid.steady")
+    private var active = false
+    private var sessionId: String? = nil
+    private var window: [(Date, Double)] = []
+    private var side: SteadySide = .warmup
+    private var outSince: Date? = nil
+    private var lastCue: Date? = nil
+    private var lastTick: Date? = nil
+    private var inBand = 0.0, elapsed = 0.0, streak = 0.0, best = 0.0
+    private var bandLow = 120.0, bandHigh = 135.0, buzzOn = true
+
+    private init() {
+        let d = UserDefaults.standard
+        let l = d.object(forKey: "steady.low") as? Int ?? 120
+        low = l
+        buzz = d.object(forKey: "steady.buzz") as? Bool ?? true
+        bandLow = Double(l)
+        bandHigh = Double(l + Self.width)
+        buzzOn = buzz
+    }
+
+    /// Same session keeps its totals when the screen is reopened; a new one starts clean.
+    func start(sessionId id: String) {
+        q.async {
+            if self.sessionId != id {
+                self.sessionId = id
+                self.window = []; self.side = .warmup; self.outSince = nil; self.lastCue = nil; self.lastTick = nil
+                self.inBand = 0; self.elapsed = 0; self.streak = 0; self.best = 0
+                self.publish(Snapshot())
+            }
+            self.lastTick = nil
+            self.active = true
+        }
+    }
+
+    func stop() { q.async { self.active = false } }
+
+    func shift(_ delta: Int) {
+        let l = min(max(low + delta, 90), 170)
+        low = l
+        UserDefaults.standard.set(l, forKey: "steady.low")
+        q.async { self.bandLow = Double(l); self.bandHigh = Double(l + Self.width) }
+    }
+
+    /// Called on the BLE queue for every strap reading; a no-op unless a cardio screen is open.
+    func feed(_ hr: Int, ble: BLEManager) {
+        q.async { self.step(hr: Double(hr), now: Date(), ble: ble) }
+    }
+
+    private func step(hr: Double, now: Date, ble: BLEManager) {
+        guard active, hr > 30 else { return }
+        let dt = lastTick.map { min(now.timeIntervalSince($0), 2) } ?? 0
+        lastTick = now
+        window.append((now, hr))
+        window.removeAll { now.timeIntervalSince($0.0) > Self.smoothSec }
+        let smooth = window.map { $0.1 }.reduce(0, +) / Double(window.count)
+
+        // 3 bpm either side of the band changes nothing, so a wobble on the edge never flips the state
+        let raw: SteadySide? = smooth < bandLow - Self.deadBand ? .below
+            : smooth > bandHigh + Self.deadBand ? .above
+            : (smooth >= bandLow && smooth <= bandHigh) ? .inBand : nil
+        if side == .warmup {
+            if raw == .inBand { side = .inBand }
+        } else if let raw {
+            side = raw
+        }
+
+        if side != .warmup { elapsed += dt }
+        if side == .inBand {
+            outSince = nil
+            inBand += dt
+            streak += dt
+            best = max(best, streak)
+        } else if side != .warmup {
+            if outSince == nil { outSince = now }
+            if let o = outSince, now.timeIntervalSince(o) >= Self.dwellSec {
+                streak = 0
+                if buzzOn, lastCue.map({ now.timeIntervalSince($0) >= Self.cooldownSec }) ?? true {
+                    lastCue = now
+                    ble.cuePulses(side == .below ? 1 : 2)
+                }
+            }
+        }
+        publish(Snapshot(hr: Int(smooth.rounded()), side: side, inBandSec: Int(inBand), elapsedSec: Int(elapsed),
+                         streakSec: Int(streak), bestSec: Int(best), lastSampleAt: now))
+    }
+
+    private func publish(_ s: Snapshot) {
+        // never relayout SwiftUI from the background (MetricKit build 250 kill)
+        DispatchQueue.main.async {
+            if UIApplication.shared.applicationState == .active { self.snap = s }
+        }
+    }
+}
+
+private struct SteadyZonePanel: View {
+    let sessionId: String
+    @ObservedObject var coach = SteadyZoneCoach.shared
+
+    var body: some View {
+        // ticks only so a dropped strap reads as "No strap signal" instead of a frozen number
+        TimelineView(.periodic(from: .now, by: 5)) { ctx in
+            let s = coach.snap
+            let stale = s.lastSampleAt.map { ctx.date.timeIntervalSince($0) > 10 } ?? true
+            let color = stale ? V3.t2 : tint(s.side)
+            V3Card {
+                VStack(spacing: 14) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Steady").font(V3Font.text(15, .semibold)).foregroundStyle(V3.t2)
+                        Spacer()
+                        Text("\(coach.low)–\(coach.high) bpm").font(V3Font.text(13, .semibold)).foregroundStyle(V3.t2)
+                    }
+                    HStack(alignment: .lastTextBaseline, spacing: 10) {
+                        Text(s.hr.map { "\($0)" } ?? "--")
+                            .font(V3Font.num(72))
+                            .tracking(-2)
+                            .foregroundStyle(color)
+                        Text(stale ? "No strap signal" : label(s.side))
+                            .font(V3Font.text(20, .semibold))
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        Spacer(minLength: 0)
+                    }
+                    gauge(hr: stale ? nil : s.hr, color: color)
+                    HStack(spacing: 10) {
+                        stat("In band", clock(s.inBandSec),
+                             s.elapsedSec >= 60 ? "\(Int((Double(s.inBandSec) / Double(s.elapsedSec) * 100).rounded()))%" : nil)
+                        stat("Streak", clock(s.streakSec), nil)
+                        stat("Best", clock(s.bestSec), nil)
+                    }
+                    beads(filled: s.inBandSec / 300)
+                    controls
+                }
+            }
+            .animation(.easeOut(duration: 0.3), value: s.side)
+        }
+        .onAppear { coach.start(sessionId: sessionId) }
+        .onDisappear { coach.stop() }
+    }
+
+    private func tint(_ side: SteadySide) -> Color {
+        switch side {
+        case .inBand: return V3.green
+        case .below: return V3.sleep
+        case .above: return V3.amber
+        case .warmup: return V3.t2
+        }
+    }
+
+    private func label(_ side: SteadySide) -> String {
+        switch side {
+        case .inBand: return "Hold it"
+        case .below: return "Push a little"
+        case .above: return "Ease off"
+        case .warmup: return "Warm up into the band"
+        }
+    }
+
+    private func clock(_ sec: Int) -> String { String(format: "%d:%02d", sec / 60, sec % 60) }
+
+    private func gauge(hr: Int?, color: Color) -> some View {
+        let lo = Double(coach.low - 30), hi = Double(coach.high + 30)
+        return GeometryReader { geo in
+            let w = geo.size.width
+            let x: (Double) -> CGFloat = { CGFloat((min(max($0, lo), hi) - lo) / (hi - lo)) * w }
+            ZStack(alignment: .leading) {
+                Capsule().fill(V3.track).frame(height: 10)
+                Capsule().fill(V3.green.opacity(0.35))
+                    .frame(width: x(Double(coach.high)) - x(Double(coach.low)), height: 10)
+                    .offset(x: x(Double(coach.low)))
+                if let hr {
+                    Circle().fill(color).frame(width: 22, height: 22)
+                        .offset(x: x(Double(hr)) - 11)
+                        .animation(.easeOut(duration: 0.8), value: hr)
+                }
+            }
+            .frame(height: 22)
+        }
+        .frame(height: 22)
+    }
+
+    private func stat(_ title: String, _ value: String, _ extra: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(V3Font.text(12, .semibold)).foregroundStyle(V3.t2)
+            HStack(alignment: .lastTextBaseline, spacing: 4) {
+                Text(value).font(V3Font.num(20)).foregroundStyle(V3.t1)
+                if let extra { Text(extra).font(V3Font.text(12, .semibold)).foregroundStyle(V3.t2) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // one bead per 5 minutes in the band, twelve for the hour
+    private func beads(filled: Int) -> some View {
+        HStack(spacing: 6) {
+            ForEach(0..<12, id: \.self) { i in
+                Circle()
+                    .fill(i < filled ? V3.green : V3.track)
+                    .frame(width: 12, height: 12)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 10) {
+            Button { coach.shift(-5) } label: {
+                Image(systemName: "minus").frame(width: 40, height: 34)
+            }
+            Button { coach.shift(5) } label: {
+                Image(systemName: "plus").frame(width: 40, height: 34)
+            }
+            Spacer(minLength: 0)
+            Toggle("Strap nudge", isOn: $coach.buzz)
+                .font(V3Font.text(14, .semibold))
+                .foregroundStyle(V3.t2)
+                .fixedSize()
+        }
+        .buttonStyle(.bordered)
+        .tint(V3.t2)
     }
 }
