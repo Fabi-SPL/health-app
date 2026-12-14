@@ -5064,6 +5064,7 @@ extension BLEManager: CBPeripheralDelegate {
         // wall-clock 10:00 or a manual "I'm awake" tap.
         DispatchQueue.main.async {
             self.healthEngine.sleepDetected = false
+            self.healthEngine.currentSleepStage = .awake
             self.healthEngine.wakeUpNotified = true
             self.healthEngine.lastWakeUpNotification = Date()
         }

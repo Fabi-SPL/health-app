@@ -63,7 +63,8 @@ extension HealthEngine {
 
         // Wake-up lock: if we woke up after 7am, no sleep until 9pm
         if let lockUntil = wakeUpLockUntil, Date() < lockUntil {
-            if sleepDetected {
+            // The alarm path cleared sleepDetected but left the stage, so 8 of 21 afternoons uploaded "light" until 21:00.
+            if sleepDetected || currentSleepStage != .awake {
                 DispatchQueue.main.async {
                     self.currentSleepStage = .awake
                     self.sleepDetected = false
