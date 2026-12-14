@@ -58,6 +58,7 @@ struct StrainDayData {
     var rhr: Double? = nil
     var dayTrimp: Double? = nil
     var dayStrain: Double? = nil
+    var serverStrain: Double? = nil
     var recovery: Double? = nil
     var recoveryNext: Double? = nil
     var physical: Double? = nil
@@ -294,7 +295,7 @@ enum StrainDayAPI {
             URLQueryItem(name: "user_id", value: "eq.\(uid)"),
             URLQueryItem(name: "metric_date", value: "gte.\(keyA)"),
             URLQueryItem(name: "metric_date", value: "lte.\(keyB)"),
-            URLQueryItem(name: "select", value: "metric_date,recovery_score,strain_physical,strain_stress,strain_autonomic,resting_hr,acwr,training_monotony,vo2max_estimate,sleep_start,sleep_end")
+            URLQueryItem(name: "select", value: "metric_date,recovery_score,strain_score,strain_physical,strain_stress,strain_autonomic,resting_hr,acwr,training_monotony,vo2max_estimate,sleep_start,sleep_end")
         ]
         let tStart = Date()
         func lap(_ what: String) { LucidScreen.trace("strain " + what + " at \(Int(Date().timeIntervalSince(tStart) * 1000)) ms") }
@@ -395,6 +396,16 @@ enum StrainDayAPI {
         out.blocks = blocks
         out.dayTrimp = annotated.dayTrimp
         out.dayStrain = StrainDayBuilder.strainAt(annotated.dayTrimp)
+        // the server owns strain (v252): its number heads the screen, the blocks keep their shares of it
+        if let server = StrainParse.num(rowA?["strain_score"]), let local = out.dayStrain, local > 0 {
+            let k = server / local
+            for i in out.blocks.indices {
+                out.blocks[i].strainAdded *= k
+                out.blocks[i].strainAfter *= k
+            }
+            out.dayStrain = server
+            out.serverStrain = server
+        }
         out.zoneMinutes = StrainDayBuilder.zoneMinutes(hr: hr, wake: wake, end: end)
         return out
     }

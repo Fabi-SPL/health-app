@@ -259,6 +259,7 @@ extension TodayV3Screen {
                                              rhrFallback: rhr, monotonyFallback: nil, vo2Fallback: nil)
         dayBattery = day.battery
         dayBatteryLive = day.batteryLive
+        if let s = day.serverStrain { engine.strainScore = (s * 10).rounded() / 10 }
     }
 
     @MainActor

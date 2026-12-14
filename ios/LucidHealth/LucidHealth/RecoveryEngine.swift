@@ -179,10 +179,8 @@ extension HealthEngine {
         let zoneWeights = calibration.strainZoneWeights
         strainAccumulator += zoneWeights[min(zone, 4)]
 
-        let strain = min(strainAccumulator, 21.0)
-
+        // strainScore is the server's (v252, every 15 min); a second count here made Today and Strain disagree
         DispatchQueue.main.async {
-            self.strainScore = round(strain * 10) / 10
             self.currentHRZone = zone
         }
     }
