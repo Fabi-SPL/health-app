@@ -37,6 +37,7 @@ struct LiveRideV3View: View {
             }
         }
         .onAppear { tracker.resume(session: session) }
+        .keepsScreenAwake(summary == nil)
         .sheet(isPresented: $showFinish) {
             LiveRideFinishSheet(session: session, busy: $finishing, gpsDistance: tracker.hasRoute) { km, load, rpe in
                 Task {
@@ -260,6 +261,24 @@ struct LiveRideV3View: View {
         let h: Int = t / 3600, m: Int = (t % 3600) / 60, s: Int = t % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
+}
+
+// MARK: - Screen stays on during a workout
+
+private struct KeepScreenAwake: ViewModifier {
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { UIApplication.shared.isIdleTimerDisabled = active }
+            .onChange(of: active) { _, now in UIApplication.shared.isIdleTimerDisabled = now }
+            .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+    }
+}
+
+extension View {
+    /// The phone does not auto-lock while this view is up and `active` holds; released when it goes away.
+    func keepsScreenAwake(_ active: Bool = true) -> some View { modifier(KeepScreenAwake(active: active)) }
 }
 
 // MARK: - Private pieces
