@@ -510,6 +510,17 @@ final class SteadyZoneCoach: ObservableObject {
 
     func stop() { q.async { self.active = false } }
 
+    #if DEBUG
+    /// Simulator screenshot only: a mid-ride state, since there is no strap there.
+    func demo() {
+        q.async {
+            self.active = false
+            self.publish(Snapshot(hr: 128, side: .inBand, inBandSec: 1112, elapsedSec: 1440, streakSec: 312, bestSec: 548,
+                                  lastSampleAt: .distantFuture))
+        }
+    }
+    #endif
+
     func shift(_ delta: Int) {
         let l = min(max(low + delta, 90), 170)
         low = l
@@ -610,7 +621,12 @@ private struct SteadyZonePanel: View {
             }
             .animation(.easeOut(duration: 0.3), value: s.side)
         }
-        .onAppear { coach.start(sessionId: sessionId) }
+        .onAppear {
+            coach.start(sessionId: sessionId)
+            #if DEBUG
+            if LucidScreen.current == .liveRide { coach.demo() }
+            #endif
+        }
         .onDisappear { coach.stop() }
     }
 
