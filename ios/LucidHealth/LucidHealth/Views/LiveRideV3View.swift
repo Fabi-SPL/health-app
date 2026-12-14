@@ -535,6 +535,8 @@ final class SteadyZoneCoach: ObservableObject {
 
     private func step(hr: Double, now: Date, ble: BLEManager) {
         guard active, hr > 30 else { return }
+        // after a strap gap the old readings and the out-of-band clock are stale: start the 20 s dwell over
+        if let t = lastTick, now.timeIntervalSince(t) > Self.smoothSec { window = []; outSince = nil }
         let dt = lastTick.map { min(now.timeIntervalSince($0), 2) } ?? 0
         lastTick = now
         window.append((now, hr))
