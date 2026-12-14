@@ -161,6 +161,7 @@ jobs:
             shoot 01-today today 15 soft
             shoot 02-health health 15 soft
             shoot 03-strain strain 15 soft
+            shoot 04-insights insights 15 soft
             xcrun simctl ui "$UDID" appearance light
             shoot 15l-activities-light activities 15
             shoot 16l-activity-route-light activity-route 20
@@ -171,6 +172,7 @@ jobs:
             shoot 08-today-light today 15 soft
             shoot 08c-health-light health 15 soft
             shoot 08d-strain-light strain 15 soft
+            shoot 08f-insights-light insights 15 soft
           else
           xcrun simctl ui "$UDID" appearance dark
           shoot 01-today today 25
