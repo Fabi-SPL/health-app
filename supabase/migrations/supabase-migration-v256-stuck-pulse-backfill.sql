@@ -156,18 +156,20 @@ CREATE OR REPLACE FUNCTION public.recompute_backfilled_workouts(p_user_id uuid)
  RETURNS integer
  LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public', 'pg_temp'
 AS $function$
-DECLARE v_id uuid; n int := 0;
+DECLARE s record; n int := 0;
 BEGIN
+  -- one session at a time, so the (user_id, recorded_at) index is used instead of a scan of the whole table;
   -- 20 min look-back on a 10 min job, so a batch that lands during a run is picked up by the next one
-  FOR v_id IN
-    SELECT s.id FROM workout_sessions s
-     WHERE s.user_id = p_user_id AND s.ended_at BETWEEN now() - interval '3 days' AND now()
-       AND EXISTS (SELECT 1 FROM realtime_health h
-                    WHERE h.user_id = s.user_id AND h.recorded_at BETWEEN s.started_at AND s.ended_at
-                      AND h.created_at > GREATEST(s.ended_at, now() - interval '20 minutes'))
+  FOR s IN
+    SELECT w.id, w.started_at, w.ended_at FROM workout_sessions w
+     WHERE w.user_id = p_user_id AND w.ended_at BETWEEN now() - interval '3 days' AND now()
   LOOP
-    PERFORM workout_recompute(v_id);
-    n := n + 1;
+    IF EXISTS (SELECT 1 FROM realtime_health h
+                WHERE h.user_id = p_user_id AND h.recorded_at BETWEEN s.started_at AND s.ended_at
+                  AND h.created_at > GREATEST(s.ended_at, now() - interval '20 minutes')) THEN
+      PERFORM workout_recompute(s.id);
+      n := n + 1;
+    END IF;
   END LOOP;
   RETURN n;
 END $function$;
