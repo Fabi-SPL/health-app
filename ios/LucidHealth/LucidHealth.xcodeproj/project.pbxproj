@@ -748,7 +748,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = LucidHealth/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "LucidHealth";
+				INFOPLIST_KEY_CFBundleDisplayName = "Keled Health";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.healthcare-fitness";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -782,7 +782,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = LucidHealth/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "LucidHealth";
+				INFOPLIST_KEY_CFBundleDisplayName = "Keled Health";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.healthcare-fitness";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -817,7 +817,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = LucidHealthWidgets/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "LucidHealth Widgets";
+				INFOPLIST_KEY_CFBundleDisplayName = "Keled Health Widgets";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -846,7 +846,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = LucidHealthWidgets/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "LucidHealth Widgets";
+				INFOPLIST_KEY_CFBundleDisplayName = "Keled Health Widgets";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

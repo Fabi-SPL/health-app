@@ -182,7 +182,7 @@ class NotificationListener {
 
     private func fire(nudge: PendingNudge) async {
         let content = UNMutableNotificationContent()
-        content.title = nudge.title ?? "Lucid"
+        content.title = nudge.title ?? "Keled"
         content.body = nudge.message
 
         if nudge.isSmartWake {
@@ -215,7 +215,7 @@ class NotificationListener {
 
         do {
             try await UNUserNotificationCenter.current().add(request)
-            log("Fired notification: \(nudge.title ?? "Lucid") — \(String(nudge.message.prefix(40)))")
+            log("Fired notification: \(nudge.title ?? "Keled") — \(String(nudge.message.prefix(40)))")
         } catch {
             log("Failed to fire notification: \(error.localizedDescription)")
         }

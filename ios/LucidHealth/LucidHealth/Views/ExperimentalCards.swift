@@ -320,7 +320,7 @@ struct SpiralAlertsLogCard: View {
                 StatusChip(text: "\(alerts.count) recent", style: .violet)
             }
 
-            Text("Mini-Lucid pings when HRV crashes 20%+ and HR rises 15%+ for ≥10 min. Cooldown 4h.")
+            Text("Keled pings when HRV crashes 20%+ and HR rises 15%+ for ≥10 min. Cooldown 4h.")
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(DS.Colors.textSecondary)
 

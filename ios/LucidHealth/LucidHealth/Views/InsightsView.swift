@@ -518,7 +518,7 @@ private struct DataGateCard: View {
                 font: .system(size: 22, weight: .heavy, design: .rounded)
             )
 
-            Text("With \(required) entries LucidHealth starts surfacing patterns between your food and your recovery.")
+            Text("With \(required) entries Keled Health starts surfacing patterns between your food and your recovery.")
                 .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(DS.Colors.textSecondary)
                 .multilineTextAlignment(.center)

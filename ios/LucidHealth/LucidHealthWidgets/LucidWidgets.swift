@@ -227,7 +227,7 @@ struct SmallWidgetView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(energyEmoji(entry.data)) Lucid")
+                    Text("\(energyEmoji(entry.data)) Keled")
                         .font(.system(size: 13, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     Text(coachLine(entry.data))
@@ -463,7 +463,7 @@ struct LucidSmallWidget: Widget {
         StaticConfiguration(kind: kind, provider: HealthDataProvider()) { entry in
             SmallWidgetView(entry: entry)
         }
-        .configurationDisplayName("Lucid Recovery")
+        .configurationDisplayName("Keled Recovery")
         .description("Strong-glance recovery, battery, and live bridge state.")
         .supportedFamilies([.systemSmall])
     }
@@ -476,7 +476,7 @@ struct LucidMediumWidget: Widget {
         StaticConfiguration(kind: kind, provider: HealthDataProvider()) { entry in
             MediumWidgetView(entry: entry)
         }
-        .configurationDisplayName("Lucid Canvas")
+        .configurationDisplayName("Keled Canvas")
         .description("A one-glance body canvas for recovery, load, and focus state.")
         .supportedFamilies([.systemMedium])
     }
@@ -787,18 +787,18 @@ struct LucidBridgeControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "LucidBridgeControl") {
             ControlWidgetButton(action: OpenBridgeIntent()) {
-                Label("Lucid Bridge", systemImage: "antenna.radiowaves.left.and.right")
+                Label("Keled Health", systemImage: "antenna.radiowaves.left.and.right")
             }
         }
-        .displayName("Lucid Bridge")
+        .displayName("Keled Health")
         .description("One-tap open Bridge — assign to Action Button or Control Center.")
     }
 }
 
 @available(iOS 18.0, *)
 struct OpenBridgeIntent: AppIntent {
-    static var title: LocalizedStringResource = "Open Lucid Bridge"
-    static var description = IntentDescription("Opens the Lucid Bridge app to the connection page.")
+    static var title: LocalizedStringResource = "Open Keled Health"
+    static var description = IntentDescription("Opens the Keled Health app to the connection page.")
     static var openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult {

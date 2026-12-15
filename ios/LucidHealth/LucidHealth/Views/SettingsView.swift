@@ -19,7 +19,7 @@ struct SettingsView: View {
             V3.sheet.ignoresSafeArea()
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    V3Header(date: "LucidHealth", title: "Settings") {
+                    V3Header(date: "Keled Health", title: "Settings") {
                         V3IconButton(symbol: "xmark") { dismiss() }
                     }
 

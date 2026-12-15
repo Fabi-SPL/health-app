@@ -19,7 +19,7 @@ struct InsightCard: View {
         HStack(spacing: 4) {
             Image(systemName: isLucid ? "diamond.fill" : "sparkles")
                 .font(.system(size: 8, weight: .bold))
-            Text(isLucid ? "LUCID · computed" : "GEMINI · AI guess")
+            Text(isLucid ? "KELED · computed" : "GEMINI · AI guess")
                 .font(.system(size: 9, weight: .bold, design: .rounded))
                 .tracking(0.5)
         }

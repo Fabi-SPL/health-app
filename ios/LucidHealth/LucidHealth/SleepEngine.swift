@@ -949,7 +949,7 @@ extension HealthEngine {
 
         let content = UNMutableNotificationContent()
         content.title = "😴 Sleep Detected"
-        content.body = "Stage: \(stage.rawValue). Not sleeping? Open Lucid Bridge to dismiss."
+        content.body = "Stage: \(stage.rawValue). Not sleeping? Open Keled Health to dismiss."
         content.sound = .default
         content.categoryIdentifier = "SLEEP_DETECTION"
 

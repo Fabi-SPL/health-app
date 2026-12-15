@@ -5,7 +5,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>CFBundleDisplayName</key>
-	<string>Lucid Health</string>
+	<string>Keled Health</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
@@ -24,22 +24,22 @@
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Lucid Health streams heart rate, HRV, and recovery data from your Whoop strap.</string>
+	<string>Keled Health streams heart rate, HRV, and recovery data from your Whoop strap.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>Lucid Health needs Bluetooth to connect to your Whoop strap.</string>
+	<string>Keled Health needs Bluetooth to connect to your Whoop strap.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Take photos of meals and scan barcodes to log food.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Pick existing meal photos to log.</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Lucid Health reads step count to improve illness detection accuracy.</string>
+	<string>Keled Health reads step count to improve illness detection accuracy.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Lucid Health writes recovery and strain scores to Apple Health.</string>
+	<string>Keled Health writes recovery and strain scores to Apple Health.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Lucid Health records your route and distance during an outdoor workout you start.</string>
+	<string>Keled Health records your route and distance during an outdoor workout you start.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Lucid Health records your route only while an outdoor workout you started is running.</string>
+	<string>Keled Health records your route only while an outdoor workout you started is running.</string>
 	<key>NSMotionUsageDescription</key>
-	<string>Lucid Health reads your steps for the time of a workout.</string>
+	<string>Keled Health reads your steps for the time of a workout.</string>
 </dict>
 </plist>
