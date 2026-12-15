@@ -4427,6 +4427,7 @@ extension SupabaseClient {
         do {
             let rows = try await rpcRows("workout_finish", body)
             guard let r = rows.first else { return nil }
+            LiveWorkout.end()
             return WorkoutSummary(
                 durationSec: wInt(r, "duration_sec") ?? 0,
                 distanceKm: wNum(r, "distance_km"),
@@ -4443,6 +4444,7 @@ extension SupabaseClient {
 
     /// Started it, never rode. Deletes rather than storing a four-second ride.
     func workoutCancel(id: String) async {
+        LiveWorkout.end()
         _ = try? await rpcRows("workout_cancel", ["p_id": id])
     }
 

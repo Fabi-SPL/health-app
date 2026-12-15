@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 // MARK: - Live workout on the approved V3 board (minerva/jobs/lh3-full, "Live ride").
 // Speed, distance and the route map have no source, so the tiles are what the server does measure.
@@ -37,7 +38,10 @@ struct LiveRideV3View: View {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
-        .onAppear { tracker.resume(session: session) }
+        .onAppear {
+            tracker.resume(session: session)
+            LiveWorkout.begin(startedAt: session.startedAt)
+        }
         .keepsScreenAwake(summary == nil)
         .sheet(isPresented: $showFinish) {
             LiveRideFinishSheet(session: session, busy: $finishing, gpsDistance: tracker.hasRoute) { km, load, rpe in
@@ -441,10 +445,131 @@ private struct LiveRideFinishSheet: View {
     }
 }
 
-// MARK: - Steady zone: hold one heart-rate band for a cardio hour, with a soft strap nudge on drift.
+// MARK: - Workout running: the strap link keeps live heart rate on and leaves stored history for later
+
+/// In UserDefaults, so it is safe from the BLE queue and survives a relaunch mid-ride. Ends by itself after 3 h.
+enum LiveWorkout {
+    private static let key = "live_workout_until"
+    static var isOn: Bool { Date().timeIntervalSince1970 < UserDefaults.standard.double(forKey: key) }
+    static func begin(startedAt: Date) {
+        UserDefaults.standard.set(startedAt.addingTimeInterval(3 * 3600).timeIntervalSince1970, forKey: key)
+    }
+    static func end() { UserDefaults.standard.removeObject(forKey: key) }
+}
+
+// MARK: - Steady zone: hold one heart-rate band for a cardio hour, with a soft tone on drift.
 // Runs on the strap's 1 Hz readings on the BLE queue, so the nudges keep coming while a video app is in front.
+// The nudge is never a strap buzz: the motor makes the strap repeat its last heart rate for 15 s to 2 min.
 
 enum SteadySide { case warmup, below, inBand, above }
+
+/// The judging part alone, with no strap, sound or clock of its own, so a recorded ride can be replayed through it.
+struct SteadyJudge {
+    static let deadBand = 3.0, dwellSec = 20.0, cooldownSec = 90.0, smoothSec = 10.0
+    static let frozenSec = 25.0, jumpBpm = 12.0, maxNudges = 3
+    /// A nudge waits while the value has sat still this long, and the count of ignored nudges clears only
+    /// after this much real time in the band, not on one spike through it.
+    static let stillSec = 8.0, heldSec = 60.0
+
+    var low = 120.0, high = 135.0
+    private(set) var side: SteadySide = .warmup
+    private(set) var smooth: Double? = nil
+    private(set) var frozenSince: Date? = nil
+    private(set) var inBand = 0.0, elapsed = 0.0, streak = 0.0, best = 0.0
+    /// Three nudges in a row changed nothing: the band is wrong for today, not him.
+    private(set) var outOfReach = false
+    private var window: [(at: Date, hr: Double)] = []
+    private var recent: [(at: Date, hr: Double)] = []
+    private var outSince: Date? = nil
+    private var lastCue: Date? = nil
+    private var lastAt: Date? = nil
+    private var lastHR: Double? = nil
+    private var sameSince: Date? = nil
+    private var sameElapsed = 0.0, sameInBand = 0.0
+    private var unanswered = 0
+
+    mutating func resumed() { lastAt = nil }
+
+    mutating func setBand(low l: Double, high h: Double) {
+        low = l; high = h
+        outSince = nil; lastCue = nil; unanswered = 0; outOfReach = false
+    }
+
+    /// Middle of the last 2 clean minutes, for a band that fits what he can hold right now.
+    var recentMedian: Double? {
+        let v = recent.map { $0.hr }.sorted()
+        return v.count >= 30 ? v[v.count / 2] : nil
+    }
+
+    /// One strap reading. Returns the side to nudge for, or nil.
+    mutating func step(hr: Double, now: Date) -> SteadySide? {
+        guard hr > 30 else { return nil }
+        let gap = lastAt.map { now.timeIntervalSince($0) }
+        let dt = gap.map { min($0, 2) } ?? 0
+        lastAt = now
+
+        // a live pulse never holds one value this long in a workout; the strap is repeating itself
+        if hr == lastHR, (gap ?? 99) < 5 {
+            if sameSince == nil { sameSince = now }
+        } else {
+            sameSince = now; sameElapsed = 0; sameInBand = 0
+        }
+        let jumped = lastHR.map { abs(hr - $0) > Self.jumpBpm } ?? false
+        lastHR = hr
+        if let s = sameSince, now.timeIntervalSince(s) >= Self.frozenSec {
+            if frozenSince == nil {
+                frozenSince = s
+                // the run-up counted as real time; take it back
+                elapsed = max(0, elapsed - sameElapsed)
+                inBand = max(0, inBand - sameInBand)
+                recent.removeAll { $0.at >= s }
+                streak = 0
+            }
+            window = []; outSince = nil; smooth = nil
+            return nil
+        }
+        frozenSince = nil
+
+        // after a gap or a catch-up jump the old readings describe a pulse he no longer has
+        if (gap ?? 0) > Self.smoothSec || jumped { window = []; outSince = nil }
+        window.append((now, hr))
+        window.removeAll { now.timeIntervalSince($0.at) > Self.smoothSec }
+        recent.append((now, hr))
+        recent.removeAll { now.timeIntervalSince($0.at) > 120 }
+        let avg = window.map { $0.hr }.reduce(0, +) / Double(window.count)
+        smooth = avg
+
+        // 3 bpm either side of the band changes nothing, so a wobble on the edge never flips the state
+        let raw: SteadySide? = avg < low - Self.deadBand ? .below
+            : avg > high + Self.deadBand ? .above
+            : (avg >= low && avg <= high) ? .inBand : nil
+        if side == .warmup {
+            if raw == .inBand { side = .inBand }
+        } else if let raw {
+            side = raw
+        }
+        guard side != .warmup else { return nil }
+
+        elapsed += dt; sameElapsed += dt
+        if side == .inBand {
+            outSince = nil
+            inBand += dt; sameInBand += dt
+            streak += dt
+            best = max(best, streak)
+            if streak >= Self.heldSec { unanswered = 0; outOfReach = false }
+            return nil
+        }
+        if outSince == nil { outSince = now }
+        guard let o = outSince, now.timeIntervalSince(o) >= Self.dwellSec else { return nil }
+        streak = 0
+        guard now.timeIntervalSince(sameSince ?? now) < Self.stillSec else { return nil }
+        guard !outOfReach, lastCue.map({ now.timeIntervalSince($0) >= Self.cooldownSec }) ?? true else { return nil }
+        if unanswered >= Self.maxNudges { outOfReach = true; return nil }
+        lastCue = now
+        unanswered += 1
+        return side
+    }
+}
 
 final class SteadyZoneCoach: ObservableObject {
     static let shared = SteadyZoneCoach()
@@ -457,10 +582,12 @@ final class SteadyZoneCoach: ObservableObject {
         var streakSec = 0
         var bestSec = 0
         var lastSampleAt: Date? = nil
+        var frozenSince: Date? = nil
+        /// Low end of a band he can hold, once the current one proved out of reach.
+        var fitLow: Int? = nil
     }
 
     static let width = 15
-    static let deadBand = 3.0, dwellSec = 20.0, cooldownSec = 90.0, smoothSec = 10.0
 
     @Published private(set) var snap = Snapshot()
     @Published private(set) var low: Int
@@ -476,21 +603,16 @@ final class SteadyZoneCoach: ObservableObject {
     private let q = DispatchQueue(label: "lucid.steady")
     private var active = false
     private var sessionId: String? = nil
-    private var window: [(Date, Double)] = []
-    private var side: SteadySide = .warmup
-    private var outSince: Date? = nil
-    private var lastCue: Date? = nil
-    private var lastTick: Date? = nil
-    private var inBand = 0.0, elapsed = 0.0, streak = 0.0, best = 0.0
-    private var bandLow = 120.0, bandHigh = 135.0, buzzOn = true
+    private var judge = SteadyJudge()
+    private var buzzOn = true
+    private var tone: AVAudioPlayer? = nil
 
     private init() {
         let d = UserDefaults.standard
         let l = d.object(forKey: "steady.low") as? Int ?? 120
         low = l
         buzz = d.object(forKey: "steady.buzz") as? Bool ?? true
-        bandLow = Double(l)
-        bandHigh = Double(l + Self.width)
+        judge.setBand(low: Double(l), high: Double(l + Self.width))
         buzzOn = buzz
     }
 
@@ -499,11 +621,12 @@ final class SteadyZoneCoach: ObservableObject {
         q.async {
             if self.sessionId != id {
                 self.sessionId = id
-                self.window = []; self.side = .warmup; self.outSince = nil; self.lastCue = nil; self.lastTick = nil
-                self.inBand = 0; self.elapsed = 0; self.streak = 0; self.best = 0
+                var fresh = SteadyJudge()
+                fresh.setBand(low: self.judge.low, high: self.judge.high)
+                self.judge = fresh
                 self.publish(Snapshot())
             }
-            self.lastTick = nil
+            self.judge.resumed()
             self.active = true
         }
     }
@@ -512,65 +635,76 @@ final class SteadyZoneCoach: ObservableObject {
 
     #if DEBUG
     /// Simulator screenshot only: a mid-ride state, since there is no strap there.
-    func demo() {
+    func demo(_ state: String?) {
         q.async {
             self.active = false
-            self.publish(Snapshot(hr: 128, side: .inBand, inBandSec: 1112, elapsedSec: 1440, streakSec: 312, bestSec: 548,
-                                  lastSampleAt: .distantFuture))
+            var s = Snapshot(hr: 128, side: .inBand, inBandSec: 1112, elapsedSec: 1440, streakSec: 312, bestSec: 548,
+                             lastSampleAt: .distantFuture)
+            switch state {
+            case "stuck": s.hr = nil; s.frozenSince = Date().addingTimeInterval(-42)
+            case "lost": s.lastSampleAt = Date().addingTimeInterval(-18)
+            case "reach": s.hr = 114; s.side = .below; s.fitLow = 110
+            default: break
+            }
+            self.publish(s)
         }
     }
     #endif
 
-    func shift(_ delta: Int) {
-        let l = min(max(low + delta, 90), 170)
+    func shift(_ delta: Int) { setLow(low + delta) }
+
+    func setLow(_ value: Int) {
+        let l = min(max(value, 90), 170)
         low = l
         UserDefaults.standard.set(l, forKey: "steady.low")
-        q.async { self.bandLow = Double(l); self.bandHigh = Double(l + Self.width) }
+        q.async { self.judge.setBand(low: Double(l), high: Double(l + Self.width)) }
     }
 
     /// Called on the BLE queue for every strap reading; a no-op unless a cardio screen is open.
-    func feed(_ hr: Int, ble: BLEManager) {
-        q.async { self.step(hr: Double(hr), now: Date(), ble: ble) }
+    func feed(_ hr: Int) {
+        q.async {
+            guard self.active, hr > 30 else { return }
+            let now = Date()
+            if let side = self.judge.step(hr: Double(hr), now: now), self.buzzOn { self.playTone(rising: side == .below) }
+            let j = self.judge
+            let fit: Int? = j.outOfReach ? j.recentMedian.map { Int(($0 / 5).rounded()) * 5 - 5 } : nil
+            self.publish(Snapshot(hr: j.smooth.map { Int($0.rounded()) }, side: j.side, inBandSec: Int(j.inBand),
+                                  elapsedSec: Int(j.elapsed), streakSec: Int(j.streak), bestSec: Int(j.best),
+                                  lastSampleAt: now, frozenSince: j.frozenSince, fitLow: fit))
+        }
     }
 
-    private func step(hr: Double, now: Date, ble: BLEManager) {
-        guard active, hr > 30 else { return }
-        // after a strap gap the old readings and the out-of-band clock are stale: start the 20 s dwell over
-        if let t = lastTick, now.timeIntervalSince(t) > Self.smoothSec { window = []; outSince = nil }
-        let dt = lastTick.map { min(now.timeIntervalSince($0), 2) } ?? 0
-        lastTick = now
-        window.append((now, hr))
-        window.removeAll { now.timeIntervalSince($0.0) > Self.smoothSec }
-        let smooth = window.map { $0.1 }.reduce(0, +) / Double(window.count)
-
-        // 3 bpm either side of the band changes nothing, so a wobble on the edge never flips the state
-        let raw: SteadySide? = smooth < bandLow - Self.deadBand ? .below
-            : smooth > bandHigh + Self.deadBand ? .above
-            : (smooth >= bandLow && smooth <= bandHigh) ? .inBand : nil
-        if side == .warmup {
-            if raw == .inBand { side = .inBand }
-        } else if let raw {
-            side = raw
-        }
-
-        if side != .warmup { elapsed += dt }
-        if side == .inBand {
-            outSince = nil
-            inBand += dt
-            streak += dt
-            best = max(best, streak)
-        } else if side != .warmup {
-            if outSince == nil { outSince = now }
-            if let o = outSince, now.timeIntervalSince(o) >= Self.dwellSec {
-                streak = 0
-                if buzzOn, lastCue.map({ now.timeIntervalSince($0) >= Self.cooldownSec }) ?? true {
-                    lastCue = now
-                    ble.cuePulses(side == .below ? 1 : 2)
-                }
+    /// Two soft notes over whatever is playing: rising = push, falling = ease off.
+    private func playTone(rising: Bool) {
+        let rate = 44100.0, note = 0.16
+        let notes = rising ? [523.25, 783.99] : [783.99, 523.25]
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate * note) * 2),
+              let out = buf.floatChannelData?[0] else { return }
+        let per = Int(rate * note)
+        buf.frameLength = AVAudioFrameCount(per * 2)
+        for (k, hz) in notes.enumerated() {
+            for i in 0..<per {
+                let wave: Double = sin(2 * Double.pi * hz * Double(i) / rate)
+                let fade: Double = sin(Double.pi * Double(i) / Double(per))
+                out[k * per + i] = Float(wave * fade * 0.5)
             }
         }
-        publish(Snapshot(hr: Int(smooth.rounded()), side: side, inBandSec: Int(inBand), elapsedSec: Int(elapsed),
-                         streakSec: Int(streak), bestSec: Int(best), lastSampleAt: now))
+        do {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(rising ? "steady-up.caf" : "steady-down.caf")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try AVAudioFile(forWriting: url, settings: format.settings).write(from: buf)
+            }
+            // same mixable session as the keep-alive player, so a video keeps playing underneath
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playback || !session.categoryOptions.contains(.mixWithOthers) {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            tone = try AVAudioPlayer(contentsOf: url)
+            tone?.play()
+        } catch {
+            print("steady tone: \(error.localizedDescription)")
+        }
     }
 
     private func publish(_ s: Snapshot) {
@@ -589,8 +723,11 @@ private struct SteadyZonePanel: View {
         // ticks only so a dropped strap reads as "No strap signal" instead of a frozen number
         TimelineView(.periodic(from: .now, by: 5)) { ctx in
             let s = coach.snap
-            let stale = s.lastSampleAt.map { ctx.date.timeIntervalSince($0) > 10 } ?? true
-            let color = stale ? V3.t2 : tint(s.side)
+            let lostSec = s.lastSampleAt.map { max(0, Int(ctx.date.timeIntervalSince($0))) }
+            let stuckSec = s.frozenSince.map { max(0, Int(ctx.date.timeIntervalSince($0))) }
+            let lost = (lostSec ?? 99) > 10
+            let noPulse = lost || stuckSec != nil
+            let color = noPulse ? V3.t2 : tint(s.side)
             V3Card {
                 VStack(spacing: 14) {
                     HStack(alignment: .firstTextBaseline) {
@@ -599,18 +736,18 @@ private struct SteadyZonePanel: View {
                         Text("\(coach.low)–\(coach.high) bpm").font(V3Font.text(13, .semibold)).foregroundStyle(V3.t2)
                     }
                     HStack(alignment: .lastTextBaseline, spacing: 10) {
-                        Text(s.hr.map { "\($0)" } ?? "--")
+                        Text(noPulse ? "--" : s.hr.map { "\($0)" } ?? "--")
                             .font(V3Font.num(72))
                             .tracking(-2)
                             .foregroundStyle(color)
-                        Text(stale ? "No strap signal" : label(s.side))
+                        Text(status(s, lost: lost, lostSec: lostSec, stuckSec: stuckSec))
                             .font(V3Font.text(20, .semibold))
                             .foregroundStyle(color)
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                         Spacer(minLength: 0)
                     }
-                    gauge(hr: stale ? nil : s.hr, color: color)
+                    gauge(hr: noPulse ? nil : s.hr, color: color)
                     HStack(spacing: 10) {
                         stat("In band", clock(s.inBandSec),
                              s.elapsedSec >= 60 ? "\(Int((Double(s.inBandSec) / Double(s.elapsedSec) * 100).rounded()))%" : nil)
@@ -618,6 +755,15 @@ private struct SteadyZonePanel: View {
                         stat("Best", clock(s.bestSec), nil)
                     }
                     beads(filled: s.inBandSec / 300)
+                    if let fit = s.fitLow, fit != coach.low {
+                        Button { coach.setLow(fit) } label: {
+                            Text("Use \(fit)–\(fit + SteadyZoneCoach.width) today")
+                                .font(V3Font.text(15, .semibold))
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(V3.green)
+                    }
                     controls
                 }
             }
@@ -626,7 +772,7 @@ private struct SteadyZonePanel: View {
         .onAppear {
             coach.start(sessionId: sessionId)
             #if DEBUG
-            if LucidScreen.current == .liveRide { coach.demo() }
+            if LucidScreen.current == .liveRide { coach.demo(ProcessInfo.processInfo.environment["STEADY_DEMO"]) }
             #endif
         }
         .onDisappear { coach.stop() }
@@ -640,6 +786,16 @@ private struct SteadyZonePanel: View {
         case .above: return V3.amber
         case .warmup: return V3.t2
         }
+    }
+
+    private func status(_ s: SteadyZoneCoach.Snapshot, lost: Bool, lostSec: Int?, stuckSec: Int?) -> String {
+        if lost {
+            guard let n = lostSec else { return "Waiting for strap" }
+            return "Strap lost \(clock(n))"
+        }
+        if let n = stuckSec { return "Pulse stuck \(clock(n))" }
+        if s.fitLow != nil { return s.side == .above ? "Band too low today" : "Band too high today" }
+        return label(s.side)
     }
 
     private func label(_ side: SteadySide) -> String {
@@ -706,7 +862,7 @@ private struct SteadyZonePanel: View {
                 Image(systemName: "plus").frame(width: 40, height: 34)
             }
             Spacer(minLength: 0)
-            Toggle("Strap nudge", isOn: $coach.buzz)
+            Toggle("Sound nudge", isOn: $coach.buzz)
                 .font(V3Font.text(14, .semibold))
                 .foregroundStyle(V3.t2)
                 .fixedSize()

@@ -51,6 +51,9 @@ jobs:
           sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
           xcodebuild -version
 
+      - name: Steady coach rules
+        run: bash scripts/steady-judge-check.sh
+
       - name: Inject auth credentials + Supabase config
         run: |
           sed -i '' 's|static let prefilledEmail: String = "BUILD_EMAIL"|static let prefilledEmail: String = "${{ secrets.EE_TASKS_EMAIL }}"|' \
@@ -158,6 +161,9 @@ jobs:
             shoot 17-activity-indoor activity-indoor 20
             shoot 18-workout-start workout-start 15
             shoot 19-live-ride live-ride 20
+            SIMCTL_CHILD_STEADY_DEMO=stuck shoot 19b-live-ride-stuck live-ride 15
+            SIMCTL_CHILD_STEADY_DEMO=lost shoot 19c-live-ride-lost live-ride 15
+            SIMCTL_CHILD_STEADY_DEMO=reach shoot 19d-live-ride-reach live-ride 15
             shoot 01-today today 15 soft
             shoot 02-health health 15 soft
             shoot 03-strain strain 15 soft
@@ -169,6 +175,7 @@ jobs:
             shoot 17l-activity-indoor-light activity-indoor 20
             shoot 18l-workout-start-light workout-start 15
             shoot 19l-live-ride-light live-ride 20
+            SIMCTL_CHILD_STEADY_DEMO=reach shoot 19dl-live-ride-reach-light live-ride 15
             shoot 08-today-light today 15 soft
             shoot 08c-health-light health 15 soft
             shoot 08d-strain-light strain 15 soft

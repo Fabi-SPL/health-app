@@ -1327,6 +1327,8 @@ class BLEManager: NSObject, ObservableObject {
     private var historyBacklogPending = false
     private var lastDrainSkipLog = Date.distantPast
     private var liveResumedAt = Date.distantPast
+    private var lastRSSIRead = Date.distantPast
+    private var rssiLog: [(at: Date, dbm: Int)] = []
 
     var historyDrainDue: Bool {
         let at = UserDefaults.standard.double(forKey: historyDrainedKey)
@@ -1354,6 +1356,8 @@ class BLEManager: NSObject, ObservableObject {
     /// Watchdog tick (bleQueue, every 30 s while streaming).
     private func considerHistoryDrain() {
         let backlog = historyBacklogPending
+        // a drain turns live heart rate off; during a workout the strap keeps the rows until it is over
+        guard !LiveWorkout.isOn else { logDrainSkip("live_workout"); return }
         guard !isDownloadingHistory, !historyUploadInFlight, peripheral != nil, cmdToStrap != nil, backlog || historyDrainDue,
               Date().timeIntervalSince(lastDrainAttempt) > (backlog ? 60 : 10 * 60) else { return }
         guard Date().timeIntervalSince(historyUploadFailedAt) > 15 * 60 else { logDrainSkip("upload_failed_recently"); return }
@@ -1375,7 +1379,7 @@ class BLEManager: NSObject, ObservableObject {
                 let allowed = backlog
                     ? self.historyDrainAllowed(sleeping: false) && Date().timeIntervalSince(self.liveResumedAt) >= (sleeping ? 300 : 30)
                     : self.historyDrainAllowed(sleeping: sleeping)
-                guard !self.isDownloadingHistory, !self.historyUploadInFlight, allowed,
+                guard !self.isDownloadingHistory, !self.historyUploadInFlight, allowed, !LiveWorkout.isOn,
                       let p = self.peripheral, let c = self.cmdToStrap else {
                     self.logDrainSkip(allowed ? "busy" : (backlog && self.historyDrainAllowed(sleeping: false) ? "live_turn" : "alarm_window"))
                     return
@@ -1421,6 +1425,10 @@ class BLEManager: NSObject, ObservableObject {
         // this, so handshake-window packets (stamped now() by the DB) can't
         // poison the staleness read. Captured by value into the +4.5s closure.
         let connectStart = Date()
+
+        // Mid-workout the pulse comes back first; the handshake below runs beside it and a gap waits for later.
+        let liveFirst = LiveWorkout.isOn
+        if liveFirst { startRealtimeStreaming() }
 
         log("Step 1: Requesting battery...")
         p.writeValue(WhoopProtocol.batteryPacket(), for: char, type: .withResponse)
@@ -1545,7 +1553,9 @@ class BLEManager: NSObject, ObservableObject {
 
                 self.bleQueue.async { [weak self] in
                     guard let self, self.peripheral != nil, self.cmdToStrap != nil else { return }
-                    if willDownload {
+                    if liveFirst {
+                        if willDownload { self.historyBacklogPending = true }
+                    } else if willDownload {
                         self.log("GAP/BACKFILL (\(usedSource)): \(gapMinutes) min — downloading history")
                         self.startHistoryDownload(overrideGapStart: gapStart)
                     } else {
@@ -2444,15 +2454,6 @@ class BLEManager: NSObject, ObservableObject {
         p.writeValue(WhoopProtocol.runHapticsPacket(patternId: patternId), for: c, type: .withResponse)
     }
 
-    /// Steady-zone nudge: `count` soft pulses 1.4 s apart (the alarm's pattern 1, stopped after 0.5 s).
-    func cuePulses(_ count: Int) {
-        for i in 0..<max(1, min(count, 3)) {
-            let t = Double(i) * 1.4
-            bleQueue.asyncAfter(deadline: .now() + t) { self.sendHapticRaw(1) }
-            bleQueue.asyncAfter(deadline: .now() + t + 0.5) { self.forceStopHaptics() }
-        }
-    }
-
     /// Aggressive stop: sends CMD 122 three times + tries pattern 0 as "silence" fallback
     internal func forceStopHaptics() {
         guard let p = peripheral, let c = cmdToStrap else {
@@ -2868,7 +2869,7 @@ extension BLEManager: CBCentralManagerDelegate {
             StrapWatchdog.shared.note("Then Bluetooth was switched off on the phone.")
             DispatchQueue.main.async { self.connectionState = .disconnected }
         case .unauthorized:
-            log("Bluetooth UNAUTHORIZED - check Settings > Lucid Bridge > Bluetooth")
+            log("Bluetooth UNAUTHORIZED - check Settings > Keled Health > Bluetooth")
         case .unsupported:
             log("Bluetooth not supported on this device")
         case .resetting:
@@ -2984,7 +2985,8 @@ extension BLEManager: CBCentralManagerDelegate {
         log("⚠️ DISCONNECTED: \(reason) [domain=\(errorDomain) code=\(errorCode)]")
         log("   State at disconnect: HR=\(heartRate) battery=\(Int(battery))% sleep=\(healthEngine.sleepDetected) readings=\(readingsToday)")
         log("   Session uptime: \(sessionUptimeText)")
-        evt("ble_disconnected", "reason=\(reason) code=\(errorCode) hr=\(heartRate) batt=\(Int(battery))% sleep=\(healthEngine.sleepDetected) uptime=\(sessionUptimeText)")
+        evt("ble_disconnected", "reason=\(reason) code=\(errorCode) hr=\(heartRate) batt=\(Int(battery))% sleep=\(healthEngine.sleepDetected) uptime=\(sessionUptimeText) \(rssiText) workout=\(LiveWorkout.isOn)")
+        rssiLog.removeAll()
         StrapWatchdog.shared.note("Then the Bluetooth link dropped (\(reason), code \(errorCode)) and the app kept trying to reconnect. Strap battery \(Int(battery))%.")
 
         // v104 — drop any partially received frame. See didConnect.
@@ -3244,6 +3246,27 @@ extension BLEManager: CBPeripheralDelegate {
                 self?.runConnectionSequence()
             }
         }
+    }
+
+    // MARK: - Signal strength, so a dropped link can be told apart from a weak one
+
+    private func sampleRSSI() {
+        guard Date().timeIntervalSince(lastRSSIRead) >= (LiveWorkout.isOn ? 5 : 30), let p = peripheral, p.state == .connected else { return }
+        lastRSSIRead = Date()
+        p.readRSSI()
+    }
+
+    /// Last reading with its age, and the weakest of the last minute.
+    private var rssiText: String {
+        guard let last = rssiLog.last else { return "rssi=none" }
+        let minute = rssiLog.filter { Date().timeIntervalSince($0.at) <= 60 }.map { $0.dbm }.min() ?? last.dbm
+        return "rssi=\(last.dbm) rssi_age=\(Int(Date().timeIntervalSince(last.at))) rssi_min60=\(minute)"
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard error == nil, RSSI.intValue < 0 else { return }
+        rssiLog.append((Date(), RSSI.intValue))
+        if rssiLog.count > 30 { rssiLog.removeFirst(rssiLog.count - 30) }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
@@ -4076,7 +4099,7 @@ extension BLEManager: CBPeripheralDelegate {
             self.showDoubleTapSheet = true
             self.sendQuickTagNotification(
                 title: "Double tap captured",
-                body: "Open Lucid to tag what just happened."
+                body: "Open Keled Health to tag what just happened."
             )
         }
     }
@@ -5469,7 +5492,8 @@ extension BLEManager: CBPeripheralDelegate {
 
                 // Feed HR to health engine (sleep stage + smart alarm + strain + body battery)
                 healthEngine.addHRReading(Int(reading.heartRate))
-                SteadyZoneCoach.shared.feed(Int(reading.heartRate), ble: self)
+                SteadyZoneCoach.shared.feed(Int(reading.heartRate))
+                sampleRSSI()
                 healthEngine.updateStrain(hr: Int(reading.heartRate))
                 healthEngine.updateBodyBattery(hr: Int(reading.heartRate))
 
@@ -5979,7 +6003,7 @@ final class StrapWatchdog {
             guard wait > 1 else { continue }
             let content = UNMutableNotificationContent()
             content.title = minutes < 30 ? "Strap silent for 10 min" : "Still no strap data after 40 min"
-            content.body = "Last heart rate \(seen). \(state) Open LucidHealth to reconnect."
+            content.body = "Last heart rate \(seen). \(state) Open Keled Health to reconnect."
             content.threadIdentifier = "strap-watchdog"
             let hour = Calendar.current.component(.hour, from: fire)
             if hour >= 22 || hour < 8 {
