@@ -745,10 +745,26 @@ private struct SteadyZonePanel: View {
             let color = noPulse ? V3.t2 : tint(s.side)
             V3Card {
                 VStack(spacing: 14) {
-                    HStack(alignment: .firstTextBaseline) {
+                    HStack(alignment: .center) {
                         Text("Steady").font(V3Font.text(15, .semibold)).foregroundStyle(V3.t2)
-                        Spacer()
-                        Text("\(coach.low)–\(coach.high) bpm").font(V3Font.text(13, .semibold)).foregroundStyle(V3.t2)
+                        Spacer(minLength: 12)
+                        Button {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            coach.setLow(coach.low == 110 ? 120 : 110)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("\(coach.low)–\(coach.high) bpm")
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .font(V3Font.text(13, .semibold))
+                            .foregroundStyle(V3.t2)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(V3.card2, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
                     }
                     HStack(alignment: .lastTextBaseline, spacing: 10) {
                         Text(noPulse ? "--" : s.hr.map { "\($0)" } ?? "--")
@@ -869,29 +885,21 @@ private struct SteadyZonePanel: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Button { coach.shift(-5) } label: {
-                    Image(systemName: "minus").frame(width: 40, height: 34)
-                }
-                Button { coach.shift(5) } label: {
-                    Image(systemName: "plus").frame(width: 40, height: 34)
-                }
-                Button { coach.setLow(110) } label: {
-                    Text("110–125")
-                        .font(V3Font.num(12, .semibold))
-                        .frame(height: 34)
-                }
-                .tint(coach.low == 110 ? V3.green : V3.t2)
-                Spacer(minLength: 0)
-                Toggle("Sound nudge", isOn: $coach.buzz)
-                    .font(V3Font.text(14, .semibold))
-                    .foregroundStyle(V3.t2)
-                    .fixedSize()
-                    .tint(V3.green)
+        HStack(spacing: 10) {
+            Button { coach.shift(-5) } label: {
+                Image(systemName: "minus").frame(width: 40, height: 34)
             }
-            .buttonStyle(.bordered)
-            .tint(V3.t2)
+            Button { coach.shift(5) } label: {
+                Image(systemName: "plus").frame(width: 40, height: 34)
+            }
+            Spacer(minLength: 0)
+            Toggle("Sound nudge", isOn: $coach.buzz)
+                .font(V3Font.text(14, .semibold))
+                .foregroundStyle(V3.t2)
+                .fixedSize()
+                .tint(V3.green)
         }
+        .buttonStyle(.bordered)
+        .tint(V3.t2)
     }
 }
