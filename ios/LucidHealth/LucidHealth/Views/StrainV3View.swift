@@ -17,6 +17,7 @@ struct StrainV3View: View {
     @State private var startKey: String? = nil
     @State private var showStartSheet = false
     @State private var reloadTask: Task<Void, Never>? = nil
+    @ObservedObject private var board = BoardStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
     private static let modes: [String] = ["Rings", "River"]
@@ -27,6 +28,11 @@ struct StrainV3View: View {
             ScrollView {
                 VStack(spacing: 12) {
                     V3Header(date: "Your day", title: "Strain") { dayStepper }
+                    if let err = board.refreshError {
+                        V3RefreshBanner(message: err, lastSynced: board.lastSyncedAt) {
+                            board.refreshError = nil
+                        }
+                    }
                     V3Segmented(options: Self.modes, selection: $mode)
                         .padding(.bottom, 4)
                     content

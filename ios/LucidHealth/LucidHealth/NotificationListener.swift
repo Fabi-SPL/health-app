@@ -35,6 +35,12 @@ class NotificationListener {
             name: .lucidReconnectBLE,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onBackgroundWake),
+            name: Notification.Name("lucidPollPendingNudges"),
+            object: nil
+        )
     }
 
     private func log(_ msg: String) {

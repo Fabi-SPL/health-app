@@ -13,11 +13,21 @@ struct LiveRideV3View: View {
     @State private var showDiscard = false
     @State private var summary: SupabaseClient.WorkoutSummary? = nil
     @State private var finishing = false
+    @EnvironmentObject private var bleManager: BLEManager
     @ObservedObject private var tracker = WorkoutTracker.shared
     @Environment(\.scenePhase) private var scenePhase
 
     private var outdoor: Bool { tracker.isOutdoor(session.id) }
     private var steady: Bool { session.typeKey.hasPrefix("cardio") || session.typeKey == "run" }
+    private var strapReconnecting: Bool {
+        if ActivityMock.active { return ProcessInfo.processInfo.environment["STEADY_DEMO"] == "lost" }
+        return bleManager.connectionState != .streaming && bleManager.connectionState != .connected
+    }
+    private var currentLiveHR: Int? {
+        if strapReconnecting { return nil }
+        if !ActivityMock.active, bleManager.heartRate > 30 { return bleManager.heartRate }
+        return live?.hrNow
+    }
 
     var body: some View {
         ZStack {
@@ -47,6 +57,7 @@ struct LiveRideV3View: View {
             LiveRideFinishSheet(session: session, busy: $finishing, gpsDistance: tracker.hasRoute) { km, load, rpe in
                 Task {
                     await MainActor.run { finishing = true }
+                    LiveWorkout.end()
                     await tracker.stop(sessionId: session.id)
                     let s = await SupabaseClient.shared.workoutFinish(
                         id: session.id, distanceKm: km, load: load, rpe: rpe
@@ -135,7 +146,8 @@ struct LiveRideV3View: View {
                 .background(V3.strain.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             Text(session.label).font(V3Font.text(15, .semibold)).foregroundStyle(V3.t2).lineLimit(1)
             Spacer(minLength: 8)
-            V3Pill(dot: V3.heart, text: "Live")
+            V3Pill(dot: strapReconnecting ? V3.amber : V3.heart,
+                   text: strapReconnecting ? "Reconnecting…" : "Live")
         }
         .padding(.horizontal, 4)
         .padding(.top, 14)
@@ -158,7 +170,8 @@ struct LiveRideV3View: View {
     }
 
     private var heroBlock: some View {
-        LiveRideHeartRing(hr: live?.hrNow, zoneIndex: zoneIndex, zoneText: zoneText, zoneColor: zoneColor, hasLive: live != nil)
+        LiveRideHeartRing(hr: currentLiveHR, zoneIndex: zoneIndex, zoneText: zoneText, zoneColor: zoneColor,
+                          hasLive: live != nil, reconnecting: strapReconnecting)
             .background(alignment: .center) { V3Glow(color: V3.strain) }
             .frame(maxWidth: .infinity)
             .padding(.top, 20)
@@ -213,6 +226,7 @@ struct LiveRideV3View: View {
 
     private func discard() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        LiveWorkout.end()
         tracker.cancel()
         Task {
             await SupabaseClient.shared.workoutCancel(id: session.id)
@@ -297,6 +311,7 @@ private struct LiveRideHeartRing: View {
     let zoneText: String
     let zoneColor: Color
     let hasLive: Bool
+    var reconnecting: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -308,17 +323,17 @@ private struct LiveRideHeartRing: View {
                         Text("bpm").font(V3Font.text(13)).foregroundStyle(V3.t2)
                     }
                 } else {
-                    V3Ring(progress: 0, color: V3.heart, lineWidth: 15, dashed: true)
-                    Text(hasLive ? "No data" : "Syncing")
-                        .font(V3Font.text(24, .semibold))
-                        .foregroundStyle(V3.t3)
+                    V3Ring(progress: 0, color: reconnecting ? V3.amber : V3.heart, lineWidth: 15, dashed: true)
+                    Text(reconnecting ? "Reconnecting" : (hasLive ? "No data" : "Syncing"))
+                        .font(V3Font.text(reconnecting ? 20 : 24, .semibold))
+                        .foregroundStyle(reconnecting ? V3.amber : V3.t3)
                 }
             }
             .frame(width: 172, height: 172)
             Text("Heart rate").font(V3Font.text(15, .semibold)).foregroundStyle(V3.t1).padding(.top, 10)
-            Text(hr == nil ? "Waiting for the strap" : zoneText)
+            Text(reconnecting ? "Reconnecting to strap…" : (hr == nil ? "Waiting for the strap" : zoneText))
                 .font(V3Font.text(12, .semibold))
-                .foregroundStyle(hr == nil ? V3.t2 : zoneColor)
+                .foregroundStyle(reconnecting ? V3.amber : (hr == nil ? V3.t2 : zoneColor))
                 .padding(.top, 2)
         }
         .fixedSize()
@@ -854,21 +869,29 @@ private struct SteadyZonePanel: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 10) {
-            Button { coach.shift(-5) } label: {
-                Image(systemName: "minus").frame(width: 40, height: 34)
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Button { coach.shift(-5) } label: {
+                    Image(systemName: "minus").frame(width: 40, height: 34)
+                }
+                Button { coach.shift(5) } label: {
+                    Image(systemName: "plus").frame(width: 40, height: 34)
+                }
+                Button { coach.setLow(110) } label: {
+                    Text("110–125")
+                        .font(V3Font.num(12, .semibold))
+                        .frame(height: 34)
+                }
+                .tint(coach.low == 110 ? V3.green : V3.t2)
+                Spacer(minLength: 0)
+                Toggle("Sound nudge", isOn: $coach.buzz)
+                    .font(V3Font.text(14, .semibold))
+                    .foregroundStyle(V3.t2)
+                    .fixedSize()
+                    .tint(V3.green)
             }
-            Button { coach.shift(5) } label: {
-                Image(systemName: "plus").frame(width: 40, height: 34)
-            }
-            Spacer(minLength: 0)
-            Toggle("Sound nudge", isOn: $coach.buzz)
-                .font(V3Font.text(14, .semibold))
-                .foregroundStyle(V3.t2)
-                .fixedSize()
-                .tint(V3.green)
+            .buttonStyle(.bordered)
+            .tint(V3.t2)
         }
-        .buttonStyle(.bordered)
-        .tint(V3.t2)
     }
 }

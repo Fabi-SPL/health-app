@@ -320,7 +320,7 @@ struct MealV3Sheet: View {
                 .symbolSize(70)
         }
         .chartXScale(domain: -20.0...80.0)
-        .chartYScale(domain: lo...hi)
+        .chartYScale(domain: lo...max(hi, lo + 5))
         .chartYAxis(.hidden)
         .chartXAxis {
             AxisMarks(values: [-20.0, 0.0, 40.0, 80.0]) { value in

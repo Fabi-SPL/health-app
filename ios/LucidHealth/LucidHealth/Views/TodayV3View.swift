@@ -63,6 +63,11 @@ private struct TodayV3Screen: View {
             ScrollView {
                 VStack(spacing: 12) {
                     header
+                    if let err = store.refreshError {
+                        V3RefreshBanner(message: err, lastSynced: store.lastSyncedAt) {
+                            store.refreshError = nil
+                        }
+                    }
                     awakeRow
                     content
                 }
@@ -581,7 +586,8 @@ extension TodayV3Screen {
             let shortSleep = (er.sleptBeforeWakeH ?? 8) + 0.6 < (er.needH ?? 8)
             let earlyClock = (er.clockOffsetH ?? 0) >= 1.0
             let highDebt = (er.balance14nH ?? 0) > 1.5
-            let warn = shortSleep || earlyClock || highDebt
+            let foggy = (er.foggyMin ?? 0) >= 15
+            let warn = shortSleep || earlyClock || highDebt || foggy
             V3Callout(
                 color: warn ? V3.amber : V3.energy,
                 bold: warn ? "Body clock & sleep." : "Alertness on track.",
@@ -900,8 +906,21 @@ extension TodayV3Screen {
     }
 
     func stageItem(_ label: String, _ key: String, _ color: Color) -> some View {
-        V3LegendItem(dot: color, label: label,
-                     value: freshNight?.positive(key).map { V3Format.duration(minutes: $0) } ?? todayV3Dash)
+        let mins: Double? = {
+            if let t = StageSegment.totals(from: store.stages) {
+                switch key {
+                case "deep_min":  return t.deep
+                case "rem_min":   return t.rem
+                case "light_min": return t.light
+                case "awake_min": return t.awake
+                default: break
+                }
+            }
+            if key == "awake_min", let a = freshNight?.scores["awake_min"], a >= 0 { return a }
+            return freshNight?.positive(key)
+        }()
+        return V3LegendItem(dot: color, label: label,
+                            value: mins.map { V3Format.duration(minutes: $0) } ?? todayV3Dash)
     }
 
     var sleepCard: some View {

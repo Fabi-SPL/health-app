@@ -666,9 +666,11 @@ private struct ActivityHRChart: View {
         }
         let hrs: [Double] = bars.map { $0.hr }
         let lo: Double = ((hrs.min() ?? 60) - 8).rounded(.down)
-        let hi: Double = ((hrs.max() ?? 180) + 6).rounded(.up)
-        let first: Date = bars.first?.t ?? logged.0
-        let last: Date = (bars.last?.t ?? logged.1).addingTimeInterval(60)
+        let hi: Double = max(((hrs.max() ?? 180) + 6).rounded(.up), lo + 10)
+        let rawFirst: Date = bars.map(\.t).min() ?? logged.0
+        let rawLast: Date = (bars.map(\.t).max() ?? logged.1).addingTimeInterval(60)
+        let first: Date = rawFirst
+        let last: Date = max(rawLast, rawFirst.addingTimeInterval(60))
         let spanMin: Double = last.timeIntervalSince(first) / 60
         let tickEvery: Int = spanMin > 150 ? 60 : spanMin > 75 ? 30 : 15
         return Chart {

@@ -770,9 +770,9 @@ struct V3Sparkline: View {
     }
 
     private func points(_ s: CGSize) -> [CGPoint] {
-        guard values.count > 1 else { return [] }
+        guard values.count > 1, let vMin = values.min(), let vMax = values.max() else { return [] }
         let pad: CGFloat = 5
-        let mn = lo ?? values.min()!, mx = hi ?? values.max()!, rg = (mx - mn) == 0 ? 1 : (mx - mn)
+        let mn = lo ?? vMin, mx = hi ?? vMax, rg = (mx - mn) == 0 ? 1 : (mx - mn)
         return values.enumerated().map { i, v in
             CGPoint(x: pad + CGFloat(i) * (s.width - 2 * pad) / CGFloat(values.count - 1),
                     y: pad + CGFloat(1 - (v - mn) / rg) * (s.height - 2 * pad))
@@ -833,8 +833,8 @@ struct V3AreaChart: View {
                     .symbol { Circle().fill(color).frame(width: 9, height: 9).overlay(Circle().stroke(V3.card, lineWidth: 2.5)) }
             }
         }
-        .chartXScale(domain: xDomain)
-        .chartYScale(domain: yDomain)
+        .chartXScale(domain: xDomain.lowerBound...max(xDomain.upperBound, xDomain.lowerBound + 0.01))
+        .chartYScale(domain: yDomain.lowerBound...max(yDomain.upperBound, yDomain.lowerBound + 0.01))
         .chartLegend(.hidden)
         .chartYAxis(.hidden)
         .chartXAxis {
@@ -847,6 +847,46 @@ struct V3AreaChart: View {
             }
         }
         .frame(height: height)
+    }
+}
+
+/// Inline non-destructive sync notice when a pull-to-refresh fails offline, keeping all last-good data visible.
+struct V3RefreshBanner: View {
+    let message: String
+    var lastSynced: Date? = nil
+    var onDismiss: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(V3.amber).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(message)
+                    .font(V3Font.text(13, .semibold))
+                    .foregroundStyle(V3.t1)
+                if let lastSynced {
+                    Text("Last synced " + V3Format.hhmm(lastSynced))
+                        .font(V3Font.text(11))
+                        .foregroundStyle(V3.t2)
+                }
+            }
+            Spacer(minLength: 8)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(V3.t3)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(V3.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(V3.amber.opacity(0.28), lineWidth: 1)
+        )
     }
 }
 

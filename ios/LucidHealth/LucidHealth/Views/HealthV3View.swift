@@ -372,6 +372,11 @@ struct HealthV3View: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
                         V3Header(date: "Last night", title: "Health") { V3KeledButton() }
+                        if let err = board.refreshError {
+                            V3RefreshBanner(message: err, lastSynced: board.lastSyncedAt) {
+                                board.refreshError = nil
+                            }
+                        }
                         V3Segmented(options: ["Sleep", "Heart", "Strain", "Body"], selection: $segment)
                             .padding(.bottom, 6)
                         segmentContent
@@ -451,7 +456,10 @@ private extension HealthV3View {
         VStack(spacing: 12) {
             sleepSummary
             if let er = board.energy {
-                let warn = ((er.sleptBeforeWakeH ?? 8) + 0.6 < (er.needH ?? 8)) || ((er.clockOffsetH ?? 0) >= 1.0)
+                let warn = ((er.sleptBeforeWakeH ?? 8) + 0.6 < (er.needH ?? 8))
+                    || ((er.clockOffsetH ?? 0) >= 1.0)
+                    || ((er.balance14nH ?? 0) > 1.5)
+                    || ((er.foggyMin ?? 0) >= 15)
                 V3Callout(color: warn ? V3.amber : V3.energy,
                           bold: warn ? "Body clock & sleep." : "Alertness on track.",
                           rest: er.line)
@@ -500,17 +508,29 @@ private extension HealthV3View {
     }
 
     var stageMins: HealthMins? {
+        if let t = StageSegment.totals(from: store.activeStages) {
+            return HealthMins(deep: t.deep, rem: t.rem, light: t.light, awake: t.awake)
+        }
         let n = store.night
         let d = n.positive("deep_min") ?? 0
         let r = n.positive("rem_min") ?? 0
         let l = n.positive("light_min") ?? 0
-        let a = n.positive("awake_min") ?? 0
+        let a = n.scores["awake_min"] ?? 0
         guard d + r + l > 0 else { return nil }
-        return HealthMins(deep: d, rem: r, light: l, awake: a)
+        return HealthMins(deep: d, rem: r, light: l, awake: max(0, a))
+    }
+
+    var singleSourceEfficiencyPct: Double? {
+        if let m = stageMins {
+            let asleep = m.deep + m.rem + m.light
+            let inBed = asleep + m.awake
+            if inBed > 0 { return (asleep / inBed) * 100.0 }
+        }
+        return store.night.efficiencyPct
     }
 
     var stagesCard: some View {
-        let eff = store.night.efficiencyPct.map { "\(Int($0.rounded()))% efficient" }
+        let eff = singleSourceEfficiencyPct.map { "\(Int($0.rounded()))% efficient" }
         return Button { showSleepSheet = true } label: {
             V3Card {
                 V3CardHeader(title: "Stages", trailing: eff)
@@ -539,7 +559,7 @@ private extension HealthV3View {
     /// The last 7 calendar nights. A night without sleep data stays in its slot as "no data" instead of vanishing.
     var weekSlots: [(id: String, hours: Double?)] {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        cal.timeZone = TimeZone(identifier: "Europe/Berlin") ?? .current
         let f = DateFormatter()
         f.calendar = cal
         f.timeZone = cal.timeZone
@@ -1072,16 +1092,28 @@ private struct HealthSleepSheet: View {
     }
 
     private var mins: HealthMins? {
+        if let t = StageSegment.totals(from: stages) {
+            return HealthMins(deep: t.deep, rem: t.rem, light: t.light, awake: t.awake)
+        }
         let d = night.positive("deep_min") ?? 0
         let r = night.positive("rem_min") ?? 0
         let l = night.positive("light_min") ?? 0
-        let a = night.positive("awake_min") ?? 0
+        let a = night.scores["awake_min"] ?? 0
         guard d + r + l > 0 else { return nil }
-        return HealthMins(deep: d, rem: r, light: l, awake: a)
+        return HealthMins(deep: d, rem: r, light: l, awake: max(0, a))
+    }
+
+    private var sheetEfficiencyPct: Double? {
+        if let m = mins {
+            let asleep = m.deep + m.rem + m.light
+            let inBed = asleep + m.awake
+            if inBed > 0 { return (asleep / inBed) * 100.0 }
+        }
+        return night.efficiencyPct
     }
 
     private var hero: some View {
-        let eff = night.efficiencyPct
+        let eff = sheetEfficiencyPct
         let score = night.positive("sleep_score")
         return V3HeroTrio(glow: V3.sleep) {
             V3SmallRing(value: eff.map { "\(Int($0.rounded()))%" } ?? "–",

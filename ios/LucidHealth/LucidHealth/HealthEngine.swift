@@ -1177,11 +1177,13 @@ class HealthEngine: ObservableObject {
 
                             var mse: Double = 0
                             for r in fullRows {
-                                let hrvScore = max(0, min(100, (r["hrv_avg"]! - 17) * (100 / 63)))
-                                let rhrScore = max(0, min(100, 100 - (r["resting_hr"]! - 49) * (100 / 44)))
-                                let slpScore = self.sleepToScore(hours: r["sleep_hours"]!)
+                                guard let hrvVal = r["hrv_avg"], let rhrVal = r["resting_hr"],
+                                      let slpVal = r["sleep_hours"], let recVal = r["recovery_score"] else { continue }
+                                let hrvScore = max(0, min(100, (hrvVal - 17) * (100 / 63)))
+                                let rhrScore = max(0, min(100, 100 - (rhrVal - 49) * (100 / 44)))
+                                let slpScore = self.sleepToScore(hours: slpVal)
                                 let predicted = hrvScore * wHRV + rhrScore * wRHR + slpScore * wSleep + 50 * wRR
-                                mse += (predicted - r["recovery_score"]!) * (predicted - r["recovery_score"]!)
+                                mse += (predicted - recVal) * (predicted - recVal)
                             }
                             mse /= Double(fullRows.count)
                             if mse < bestMSE { bestMSE = mse; bestW = (wHRV, wRHR, wSleep, wRR) }

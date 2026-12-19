@@ -3576,8 +3576,11 @@ extension SupabaseClient {
     // MARK: - Photo Upload
 
     func uploadFoodPhoto(_ data: Data, filename: String) async throws -> String {
-        let path = "\(userId)/\(filename)"
-        let url = URL(string: "\(baseURL)/storage/v1/object/food-photos/\(path)")!
+        let safeFilename = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "photo.jpg"
+        let path = "\(userId)/\(safeFilename)"
+        guard let url = URL(string: "\(baseURL)/storage/v1/object/food-photos/\(path)") else {
+            throw NSError(domain: "Supabase", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid food photo URL"])
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")

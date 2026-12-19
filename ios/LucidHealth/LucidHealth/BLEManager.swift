@@ -7,6 +7,7 @@ import ActivityKit
 import WidgetKit
 import UIKit
 import MetricKit
+import MachO
 
 enum ConnectionState: String {
     case disconnected = "Disconnected"
@@ -114,6 +115,10 @@ class BLEManager: NSObject, ObservableObject {
     private var typeCountsFlushScheduled = false      // bleQueue only
     private var stdHRSeen = false                     // bleQueue only
     private var phoneBatteryPct = -1
+    private var hasBatteryReading = false
+    private var connectFailCount = 0
+    private var clockSyncedThisLaunch = false
+    private var lastWatchdogNudgePoll = Date.distantPast
     private var lastTailWrite = Date.distantPast      // logQueue only
     private static let logTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -175,7 +180,8 @@ class BLEManager: NSObject, ObservableObject {
     // regenerates on every BLE reconnect so packet_debug rows group cleanly per
     // connection session.
     var debugPacketCapture: Bool {
-        UserDefaults.standard.object(forKey: "debug_packet_capture") as? Bool ?? true
+        guard !LiveWorkout.isOn else { return false }
+        return UserDefaults.standard.object(forKey: "debug_packet_capture") as? Bool ?? true
     }
     // v100 — default OFF. The opcode sweep + payload-variant scan were RE tools to
     // find the IMU enable format; that's solved (81[1]->106[1,1]). Leaving them on
@@ -186,7 +192,8 @@ class BLEManager: NSObject, ObservableObject {
     }
     /// Opt-in only. On, the strap records raw IMU into history (see the v108 note in the connect path).
     var rawCaptureEnabled: Bool {
-        UserDefaults.standard.object(forKey: "raw_imu_capture_enabled") as? Bool ?? false
+        guard !LiveWorkout.isOn else { return false }
+        return UserDefaults.standard.object(forKey: "raw_imu_capture_enabled") as? Bool ?? false
     }
     /// v115: how far back a history record may be and still be stored. Was 96 h, but the strap is trimmed
     /// before this filter runs, so a backlog older than the window was downloaded, trimmed and thrown away
@@ -874,6 +881,9 @@ class BLEManager: NSObject, ObservableObject {
         print(line)
         logQueue.async {
             self.logPushBuffer.append(line)
+            if self.logPushBuffer.count > 2_000 {
+                self.logPushBuffer.removeFirst(self.logPushBuffer.count - 1_600)
+            }
             let now = Date()
             if now.timeIntervalSince(self.lastTailWrite) >= 5 {
                 self.lastTailWrite = now
@@ -882,6 +892,9 @@ class BLEManager: NSObject, ObservableObject {
         }
         DispatchQueue.main.async {
             self.uiLogPending.append(line)
+            if self.uiLogPending.count > 200 {
+                self.uiLogPending.removeFirst(self.uiLogPending.count - 200)
+            }
             guard !self.uiLogFlushScheduled else { return }
             self.uiLogFlushScheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -959,14 +972,14 @@ class BLEManager: NSObject, ObservableObject {
             // when the app was alive even if nothing else logs
             let hr = self.heartRate
             let conn = self.connectionState.rawValue
-            let bat = Int(self.battery)
+            let batText = self.hasBatteryReading ? "\(Int(self.battery))%" : "unknown"
             let sleep = self.healthEngine.sleepDetected
             let uptime = self.sessionUptimeText
             let phone = self.phoneBatteryPct
             let mem = Self.memoryFootprintMB()
             let thermal = ProcessInfo.processInfo.thermalState.rawValue
             let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0
-            self.log("💓 Heartbeat: \(conn) HR=\(hr) bat=\(bat)% sleep=\(sleep) up=\(uptime) phone=\(phone)% mem=\(mem)MB thermal=\(thermal) lpm=\(lpm)")
+            self.log("💓 Heartbeat: \(conn) HR=\(hr) bat=\(batText) sleep=\(sleep) up=\(uptime) phone=\(phone)% mem=\(mem)MB thermal=\(thermal) lpm=\(lpm)")
             self.flushRemoteLogs()
         }
         timer.resume()
@@ -1201,8 +1214,13 @@ class BLEManager: NSObject, ObservableObject {
         let timer = DispatchSource.makeTimerSource(queue: bleQueue)
         timer.schedule(deadline: .now() + watchdogInterval, repeating: watchdogInterval)
         timer.setEventHandler { [weak self] in
-            self?.checkDataFreshness()
-            self?.considerHistoryDrain()
+            guard let self else { return }
+            self.checkDataFreshness()
+            self.considerHistoryDrain()
+            if Date().timeIntervalSince(self.lastWatchdogNudgePoll) >= 30 {
+                self.lastWatchdogNudgePoll = Date()
+                NotificationCenter.default.post(name: Notification.Name("lucidPollPendingNudges"), object: nil)
+            }
         }
         timer.resume()
         watchdogTimer = timer
@@ -1433,44 +1451,46 @@ class BLEManager: NSObject, ObservableObject {
         log("Step 1: Requesting battery...")
         p.writeValue(WhoopProtocol.batteryPacket(), for: char, type: .withResponse)
 
-        bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("Step 2: Requesting clock...")
-            p.writeValue(WhoopProtocol.clockPacket(), for: c, type: .withResponse)
-        }
+        if !liveFirst || !clockSyncedThisLaunch {
+            bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("Step 2: Requesting clock...")
+                p.writeValue(WhoopProtocol.clockPacket(), for: c, type: .withResponse)
+            }
 
-        // v118: a strap that ran flat comes back with its clock at 1971 and stores nothing to flash
-        // until the clock is set, so set it on every connect and read it back once for the log.
-        clockReadsThisConnection = 0
-        bleQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("Step 3: Syncing strap clock to real time...")
-            for pkt in WhoopProtocol.setClockPackets() {
-                p.writeValue(pkt, for: c, type: .withResponse)
+            clockReadsThisConnection = 0
+            bleQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("Step 3: Syncing strap clock to real time...")
+                for pkt in WhoopProtocol.setClockPackets() {
+                    p.writeValue(pkt, for: c, type: .withResponse)
+                }
+                self.clockSyncedThisLaunch = true
+            }
+
+            bleQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                p.writeValue(WhoopProtocol.clockPacket(), for: c, type: .withResponse)
             }
         }
 
-        bleQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            p.writeValue(WhoopProtocol.clockPacket(), for: c, type: .withResponse)
-        }
+        if !liveFirst {
+            bleQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("Step 4: Requesting device status...")
+                p.writeValue(WhoopProtocol.helloHarvardPacket(), for: c, type: .withResponse)
+            }
 
-        bleQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("Step 4: Requesting device status...")
-            p.writeValue(WhoopProtocol.helloHarvardPacket(), for: c, type: .withResponse)
-        }
+            bleQueue.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("Step 4b: Listing available haptic patterns...")
+                p.writeValue(WhoopProtocol.listHapticsPacket(), for: c, type: .withResponse)
+            }
 
-        bleQueue.asyncAfter(deadline: .now() + 3.5) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("Step 4b: Listing available haptic patterns...")
-            p.writeValue(WhoopProtocol.listHapticsPacket(), for: c, type: .withResponse)
-        }
-
-        // v116: how deep the strap's unsent queue is, read-only, before CMD 22 (never after it, see below).
-        bleQueue.asyncAfter(deadline: .now() + 3.9) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            p.writeValue(WhoopProtocol.getDataRangePacket(), for: c, type: .withResponse)
+            bleQueue.asyncAfter(deadline: .now() + 3.9) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                p.writeValue(WhoopProtocol.getDataRangePacket(), for: c, type: .withResponse)
+            }
         }
 
         // After Step 4/4b: when CMD 35 + haptic list landed after CMD 22, 130 of 139 syncs froze after ~5 packets.
@@ -1589,22 +1609,22 @@ class BLEManager: NSObject, ObservableObject {
         // line 1826 (on actual disconnect). May 7 silent backfill miss → fixed.
         log("STREAMING - HR data active!")
 
-        // v66 — enable full signal capture. Stagger commands so the strap
-        // has time to respond to each one without drops.
-        bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("v66: Requesting firmware version (CMD 7)")
-            p.writeValue(WhoopProtocol.firmwareVersionPacket(), for: c, type: .withResponse)
-        }
-        bleQueue.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("v66: Requesting extended battery (CMD 98)")
-            p.writeValue(WhoopProtocol.extendedBatteryPacket(), for: c, type: .withResponse)
-        }
-        bleQueue.asyncAfter(deadline: .now() + 2.2) { [weak self] in
-            guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
-            self.log("v66: Requesting body location (CMD 84)")
-            p.writeValue(WhoopProtocol.bodyLocationPacket(), for: c, type: .withResponse)
+        if !LiveWorkout.isOn {
+            bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("v66: Requesting firmware version (CMD 7)")
+                p.writeValue(WhoopProtocol.firmwareVersionPacket(), for: c, type: .withResponse)
+            }
+            bleQueue.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("v66: Requesting extended battery (CMD 98)")
+                p.writeValue(WhoopProtocol.extendedBatteryPacket(), for: c, type: .withResponse)
+            }
+            bleQueue.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
+                self.log("v66: Requesting body location (CMD 84)")
+                p.writeValue(WhoopProtocol.bodyLocationPacket(), for: c, type: .withResponse)
+            }
         }
         // v108 — raw capture is OFF unless raw_imu_capture_enabled is set. Since v105
         // (09-21) 106+81 in the working order made the strap flash 1917/1921-byte
@@ -2794,25 +2814,28 @@ class BLEManager: NSObject, ObservableObject {
 
     // MARK: - Auto-Reconnect (AGGRESSIVE — never gives up)
 
-    private func immediateReconnect(to peripheral: CBPeripheral) {
+    private func immediateReconnect(to peripheral: CBPeripheral, minimalOptions: Bool = false) {
         log("IMMEDIATE RECONNECT — requesting persistent connection...")
         connectionInitiated = false
         cmdToStrap = nil
 
-        // CBConnectPeripheralOptionEnableAutoReconnect (iOS 17+)
-        // This tells iOS to auto-reconnect even across app restarts
-        var options: [String: Any] = [
-            CBConnectPeripheralOptionNotifyOnConnectionKey: true,
-            CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-            CBConnectPeripheralOptionNotifyOnNotificationKey: true
-        ]
-
-        if #available(iOS 17.0, *) {
-            options[CBConnectPeripheralOptionEnableAutoReconnect] = true
+        // Do not pass CBConnectPeripheralOptionEnableAutoReconnect: iOS 26/27 rejects it with
+        // CBError.invalidParameters on unpaired custom GATT peripherals; CoreBluetooth connect() + state restoration already persists indefinitely.
+        if minimalOptions {
+            centralManager.connect(peripheral, options: nil)
+        } else {
+            let options: [String: Any] = [
+                CBConnectPeripheralOptionNotifyOnConnectionKey: true,
+                CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
+                CBConnectPeripheralOptionNotifyOnNotificationKey: true
+            ]
+            centralManager.connect(peripheral, options: options)
         }
-
-        centralManager.connect(peripheral, options: options)
-        DispatchQueue.main.async { self.connectionState = .connecting }
+        DispatchQueue.main.async {
+            if self.connectionState != .connecting {
+                self.connectionState = .connecting
+            }
+        }
     }
 
     private func scheduleReconnect() {
@@ -2836,6 +2859,20 @@ class BLEManager: NSObject, ObservableObject {
     private func loadPeripheralId() -> UUID? {
         guard let str = UserDefaults.standard.string(forKey: peripheralIdKey) else { return nil }
         return UUID(uuidString: str)
+    }
+
+    /// User-triggered private diagnostic snapshot sent straight to our EU Supabase server (zero Apple/third-party middleman, scrubbed of PII/health values).
+    func sendDiagnosticsNow() async -> Bool {
+        flushRemoteLogs()
+        let base = AppDiagnostics.executableBaseHex()
+        let iosVer = await MainActor.run { UIDevice.current.systemVersion }
+        let payload = "commit=\(BuildInfo.commitHash) version=\(BuildInfo.codeVersion) state=\(connectionState.rawValue)"
+            + " up=\(sessionUptimeText) mem=\(Self.memoryFootprintMB())MB thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"
+            + " image_base=\(base) ios=\(iosVer)"
+        supabase.pushDebugLog(key: "manual_diagnostic_report", value: AppDiagnostics.scrubPII(payload))
+        let past = MXMetricManager.shared.pastDiagnosticPayloads
+        if !past.isEmpty { AppDiagnostics.shared.didReceive(past, forceUpload: true) }
+        return true
     }
 }
 
@@ -2924,6 +2961,7 @@ extension BLEManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        connectFailCount = 0
         DispatchQueue.main.async { self.connectTimeout?.invalidate() }
         log("CONNECTED to \(peripheral.name ?? "Whoop")")
         evt("ble_connected", "name=\(peripheral.name ?? "Whoop") batt=\(Int(battery))%")
@@ -2981,12 +3019,13 @@ extension BLEManager: CBCentralManagerDelegate {
         let reason = error?.localizedDescription ?? "clean disconnect"
         let errorCode = (error as? NSError)?.code ?? -1
         let errorDomain = (error as? NSError)?.domain ?? "none"
+        let batText = hasBatteryReading ? "\(Int(battery))%" : "unknown"
         log("⚠️ DISCONNECTED: \(reason) [domain=\(errorDomain) code=\(errorCode)]")
-        log("   State at disconnect: HR=\(heartRate) battery=\(Int(battery))% sleep=\(healthEngine.sleepDetected) readings=\(readingsToday)")
+        log("   State at disconnect: HR=\(heartRate) battery=\(batText) sleep=\(healthEngine.sleepDetected) readings=\(readingsToday)")
         log("   Session uptime: \(sessionUptimeText)")
-        evt("ble_disconnected", "reason=\(reason) code=\(errorCode) hr=\(heartRate) batt=\(Int(battery))% sleep=\(healthEngine.sleepDetected) uptime=\(sessionUptimeText) \(rssiText) workout=\(LiveWorkout.isOn)")
+        evt("ble_disconnected", "reason=\(reason) code=\(errorCode) hr=\(heartRate) batt=\(batText) sleep=\(healthEngine.sleepDetected) uptime=\(sessionUptimeText) \(rssiText) workout=\(LiveWorkout.isOn)")
         rssiLog.removeAll()
-        StrapWatchdog.shared.note("Then the Bluetooth link dropped (\(reason), code \(errorCode)) and the app kept trying to reconnect. Strap battery \(Int(battery))%.")
+        StrapWatchdog.shared.note("Then the Bluetooth link dropped (\(reason), code \(errorCode)) and the app kept trying to reconnect. Strap battery \(batText).")
 
         // v104 — drop any partially received frame. See didConnect.
         rxAssembly.removeAll()
@@ -3107,10 +3146,19 @@ extension BLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         let reason = error?.localizedDescription ?? "no error given"
-        log("CONNECT FAILED: \(reason)")
-
-        // Still try to reconnect aggressively
-        immediateReconnect(to: peripheral)
+        let code = (error as? NSError)?.code ?? -1
+        connectFailCount += 1
+        let delay = min(30.0, pow(2.0, Double(min(max(connectFailCount - 1, 0), 5))))
+        log("CONNECT FAILED (#\(connectFailCount), code=\(code)): \(reason) — retry in \(Int(delay))s")
+        if connectFailCount >= 5 {
+            connectFailCount = 0
+            scheduleReconnect()
+            return
+        }
+        let useMinimal = (code == CBError.invalidParameters.rawValue) || connectFailCount >= 2
+        bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.immediateReconnect(to: peripheral, minimalOptions: useMinimal)
+        }
     }
 
     // Background state restoration — iOS relaunches app after termination
@@ -3227,7 +3275,7 @@ extension BLEManager: CBPeripheralDelegate {
                 // Read standard Device Information chars
                 let diChars: Set<CBUUID> = [manufacturerUUID, modelNumberUUID, serialNumberUUID,
                                              hardwareRevUUID, firmwareRevUUID, softwareRevUUID, systemIdUUID]
-                if diChars.contains(char.uuid) && char.properties.contains(.read) {
+                if diChars.contains(char.uuid) && char.properties.contains(.read) && (!LiveWorkout.isOn || deviceInfo.isEmpty) {
                     peripheral.readValue(for: char)
                     log("  >>> Reading Device Info: \(char.uuid.uuidString)")
                 }
@@ -3746,6 +3794,7 @@ extension BLEManager: CBPeripheralDelegate {
 
         if cmd == WhoopCommand.getBatteryLevel.rawValue {
             if let level = WhoopProtocol.parseBattery(packet.data) {
+                hasBatteryReading = true
                 DispatchQueue.main.async {
                     self.battery = level
                     self.healthEngine.addBatteryReading(level)
@@ -6065,31 +6114,54 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
         if !past.isEmpty { didReceive(past) }
     }
 
+    static func executableBaseHex() -> String {
+        guard let hdr = _dyld_get_image_header(0) else { return "unknown" }
+        return String(format: "0x%llx", UInt64(UInt(bitPattern: hdr)))
+    }
+
+    /// Strips email addresses and raw biometric numbers from crash/diagnostic metadata (App Store 5.1.3 & GDPR).
+    static func scrubPII(_ text: String) -> String {
+        var out = text
+        if let mailRe = try? NSRegularExpression(pattern: "[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}", options: [.caseInsensitive]) {
+            out = mailRe.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "[redacted-email]")
+        }
+        if let bioRe = try? NSRegularExpression(pattern: "\\b(hr|rr|hrv|rmssd|sleep_stage)=[^\\s,\"]+", options: [.caseInsensitive]) {
+            out = bioRe.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "$1=[redacted]")
+        }
+        return out
+    }
+
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        didReceive(payloads, forceUpload: false)
+    }
+
+    func didReceive(_ payloads: [MXDiagnosticPayload], forceUpload: Bool) {
         guard let ble else { return }
         let iso = ISO8601DateFormatter()
-        // pastDiagnosticPayloads can hand back payloads already reported; keep only newer ones.
         let ud = UserDefaults.standard
         let seenEnd = ud.double(forKey: "mx_diag_last_end")
-        let fresh = payloads.filter { $0.timeStampEnd.timeIntervalSince1970 > seenEnd }
-        if let newest = fresh.map({ $0.timeStampEnd.timeIntervalSince1970 }).max() {
+        let fresh = forceUpload ? Array(payloads.suffix(1)) : payloads.filter { $0.timeStampEnd.timeIntervalSince1970 > seenEnd }
+        if !forceUpload, let newest = fresh.map({ $0.timeStampEnd.timeIntervalSince1970 }).max() {
             ud.set(newest, forKey: "mx_diag_last_end")
         }
+        let base = Self.executableBaseHex()
         for p in fresh {
             let window = "at=\(iso.string(from: p.timeStampBegin)) end=\(iso.string(from: p.timeStampEnd))"
             for c in p.crashDiagnostics ?? [] {
-                let line = "\(window) type=\(c.exceptionType?.stringValue ?? "-") code=\(c.exceptionCode?.stringValue ?? "-")"
+                let rawLine = "\(window) type=\(c.exceptionType?.stringValue ?? "-") code=\(c.exceptionCode?.stringValue ?? "-")"
                     + " signal=\(c.signal?.stringValue ?? "-") build=\(c.metaData.applicationBuildVersion)"
+                    + " commit=\(BuildInfo.commitHash) image_base=\(base)"
                     + " reason=\(c.terminationReason ?? "-")"
+                let line = Self.scrubPII(rawLine)
                 ble.log("💥 Crash report from an earlier run: \(line)")
                 ble.supabase.pushDebugLog(key: "app_crash", value: line)
             }
             for h in p.hangDiagnostics ?? [] {
                 let secs = h.hangDuration.converted(to: .seconds).value
-                ble.supabase.pushDebugLog(key: "app_hang", value: "\(window) seconds=\(String(format: "%.1f", secs))")
+                ble.supabase.pushDebugLog(key: "app_hang", value: "\(window) build=\(h.metaData.applicationBuildVersion) commit=\(BuildInfo.commitHash) seconds=\(String(format: "%.1f", secs))")
             }
             if let json = String(data: p.jsonRepresentation(), encoding: .utf8) {
-                ble.supabase.pushDebugLog(key: "metrickit_diagnostic", value: String(json.prefix(400_000)))
+                ble.supabase.pushDebugLog(key: "metrickit_diagnostic", value: Self.scrubPII(String(json.prefix(400_000))))
             }
         }
     }

@@ -347,7 +347,7 @@ struct BiostateDashboardView: View {
         case .respiration:
             let vals = graphPoints.map(\.value)
             let lo = max((vals.min() ?? 8) - 2, 0)
-            let hi = (vals.max() ?? 24) + 2
+            let hi = max((vals.max() ?? 24) + 2, lo + 4)
             return lo...hi
         }
     }

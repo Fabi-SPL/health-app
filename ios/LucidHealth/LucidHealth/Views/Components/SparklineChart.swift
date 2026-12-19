@@ -69,7 +69,7 @@ struct SparklineChart: View {
         }
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
-        .chartYScale(domain: minY...maxY)
+        .chartYScale(domain: minY...max(maxY, minY + 1))
         .chartXScale(domain: 0...(max(values.count - 1, 1)))
         .frame(height: height)
     }

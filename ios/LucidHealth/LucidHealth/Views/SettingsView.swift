@@ -869,6 +869,8 @@ private struct CredentialOverrideCard: View {
 
 private struct BLEDiagnosticsCard: View {
     @ObservedObject var bleManager: BLEManager
+    @State private var sendingReport = false
+    @State private var reportSent = false
 
     var body: some View {
         V3Card {
@@ -917,6 +919,24 @@ private struct BLEDiagnosticsCard: View {
                 }
                 .padding(.top, 12)
             }
+
+            V3Button(
+                title: reportSent ? "Sent to Keled server" : (sendingReport ? "Sending…" : "Send report to Keled"),
+                symbol: reportSent ? "checkmark.circle.fill" : "paperplane.fill",
+                secondary: true
+            ) {
+                guard !sendingReport else { return }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                sendingReport = true
+                Task {
+                    let ok = await bleManager.sendDiagnosticsNow()
+                    await MainActor.run {
+                        sendingReport = false
+                        reportSent = ok
+                    }
+                }
+            }
+            .padding(.top, 10)
         }
     }
 }

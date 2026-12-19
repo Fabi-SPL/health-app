@@ -51,6 +51,7 @@ enum LucidScreen: String {
         #endif
     }
     private static var guardInstalled = false
+    private static let processStart = Date()
 
     /// -LucidOffline: refuse every request, so a runner that cannot reach the server shows the empty state fast.
     static let forceOffline: Bool = {
@@ -94,7 +95,12 @@ enum LucidScreen: String {
     static func markRendered(_ screens: [LucidScreen]) {
         #if DEBUG
         guard let cur = current, screens.contains(cur) else { return }
+        let appearMs = Int(Date().timeIntervalSince(processStart) * 1000)
+        let memMB = BLEManager.memoryFootprintMB()
+        trace("rendered_appear screen=\(cur.rawValue) cold_appear_ms=\(appearMs) mem_mb=\(memMB)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            let settleMemMB = BLEManager.memoryFootprintMB()
+            trace("rendered_settled screen=\(cur.rawValue) settled_ms=\(Int(Date().timeIntervalSince(processStart) * 1000)) mem_mb=\(settleMemMB)")
             let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             try? Data("ok".utf8).write(to: dir.appendingPathComponent("lucid-screen-\(cur.rawValue).ok"))
         }
@@ -284,6 +290,25 @@ struct StageSegment: Identifiable {
     static func stage(at date: Date, in segs: [StageSegment]) -> String? {
         segs.last(where: { $0.start <= date })?.stage
     }
+
+    /// Single-source stage totals directly from the rendered StageSegment array, guaranteeing 0 min drift between top summary % and bottom chart.
+    static func totals(from segs: [StageSegment]) -> (deep: Double, rem: Double, light: Double, awake: Double)? {
+        guard !segs.isEmpty else { return nil }
+        var d = 0.0, r = 0.0, l = 0.0, a = 0.0
+        for seg in segs {
+            if seg.stage == "gap" || (seg.isGap && seg.end.timeIntervalSince(seg.start) >= 180) { continue }
+            let mins = max(0, seg.end.timeIntervalSince(seg.start) / 60.0)
+            switch seg.stage {
+            case "deep":  d += mins
+            case "rem":   r += mins
+            case "light": l += mins
+            case "awake": a += mins
+            default: break
+            }
+        }
+        guard d + r + l > 0 else { return nil }
+        return (deep: d.rounded(), rem: r.rounded(), light: l.rounded(), awake: a.rounded())
+    }
 }
 
 // MARK: - Shared data for the board screens
@@ -301,6 +326,7 @@ final class BoardStore: ObservableObject {
     @Published var loadedOnce = false
     @Published var isRefreshing = false
     @Published var lastSyncedAt: Date? = nil
+    @Published var refreshError: String? = nil
     private var inflight: Task<Void, Never>?
     private var pullInflight: Task<Void, Never>?
     private var lastLoad: Date?
@@ -324,14 +350,20 @@ final class BoardStore: ObservableObject {
         let p = Task { @MainActor in
             self.isRefreshing = true
             defer { self.isRefreshing = false }
+            var recomputeFailed = false
             if !ble.healthEngine.sleepDetected {
                 if let r = await ble.supabase.recomputeHealthMetrics() {
                     ble.healthEngine.applyServerRecompute(r)
                     if let s = r.strainScore, s > 0 { ble.healthEngine.strainScore = (s * 10).rounded() / 10 }
                     if let b = r.bodyBattery, b > 0 { ble.healthEngine.bodyBattery = b }
+                } else {
+                    recomputeFailed = true
                 }
             }
             await self.refresh(force: true)
+            if recomputeFailed && self.refreshError == nil && self.lastSyncedAt == nil {
+                self.refreshError = "Couldn't reach server — showing last synced data"
+            }
             await ble.refreshSmartWakeStatus()
         }
         pullInflight = p
@@ -343,7 +375,10 @@ final class BoardStore: ObservableObject {
     /// (10-24 10:50: five RPCs "cancelled" in one second), and a cancelled load used to blank the board.
     func refresh(force: Bool = false) async {
         markStaleIfDayChanged()
-        if let t = inflight { await t.value; return }
+        if let t = inflight {
+            await t.value
+            if !force { return }
+        }
         if !force, let l = lastLoad, Date().timeIntervalSince(l) < 120 { return }
         let t = Task { @MainActor in await self.load() }
         inflight = t
@@ -387,6 +422,9 @@ final class BoardStore: ObservableObject {
             let now = Date()
             lastLoad = now
             lastSyncedAt = now
+            refreshError = nil
+        } else if !LucidScreen.forceOffline && LucidScreen.current != .offline {
+            refreshError = scores != nil ? "Couldn't refresh — showing last synced data" : "Couldn't reach server"
         }
         loadedOnce = true
     }
@@ -1783,7 +1821,7 @@ struct BoardInsightsTop: View {
                             }
                         }
                 }
-                .chartXScale(domain: lo...hi)
+                .chartXScale(domain: lo...max(hi, lo + 1))
                 .chartYScale(domain: 0...105)
                 .chartYAxis {
                     AxisMarks(position: .leading, values: [0, 50, 100]) { _ in
