@@ -418,6 +418,12 @@ fileprivate struct StrainSeg {
 enum StrainDayBuilder {
     static let maxHR: Double = 194
     static let zoneReserveCuts: [Double] = [0.35, 0.55, 0.70, 0.85, 0.93]
+    static let zoneStarts: [Double] = zoneStarts(rhr: 51)
+
+    static func zoneStarts(rhr: Double?) -> [Double] {
+        let r = (rhr ?? 51) > 25 ? (rhr ?? 51) : 51
+        return zoneReserveCuts.map { (r + $0 * (maxHR - r)).rounded() }
+    }
 
     static func bucketTrimp(minutes: Double, bpm: Double, rhr: Double) -> Double {
         let hrr = min(max((bpm - rhr) / max(maxHR - rhr, 1), 0), 1)

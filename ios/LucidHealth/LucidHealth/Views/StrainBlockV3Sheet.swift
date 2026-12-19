@@ -104,8 +104,9 @@ struct StrainBlockV3Sheet: View {
     }
 
     private func zoneMinutes(_ list: [BlockV3Slice]) -> (below: Double, zone1: Double, zone2: Double) {
-        let z1: Double = StrainDayBuilder.zoneStarts[0]
-        let z2: Double = StrainDayBuilder.zoneStarts[1]
+        let cuts: [Double] = StrainDayBuilder.zoneStarts(rhr: day.rhr)
+        let z1: Double = cuts[0]
+        let z2: Double = cuts[1]
         var below: Double = 0
         var one: Double = 0
         var two: Double = 0
@@ -150,7 +151,7 @@ struct StrainBlockV3Sheet: View {
         return V3Card {
             V3CardHeader(icon: "heart.fill", iconColor: V3.heart, title: "Heart rate", trailing: heartTrailing(list))
             if list.count >= 2 {
-                BlockV3HRChart(slices: list, start: block.start, end: block.end, avg: avgHR ?? 0, ticks: tickDates)
+                BlockV3HRChart(slices: list, start: block.start, end: block.end, avg: avgHR ?? 0, rhr: day.rhr, ticks: tickDates)
                     .padding(.top, 14)
                 zoneLegend(list)
             } else {
@@ -281,6 +282,7 @@ private struct BlockV3HRChart: View {
     let start: Date
     let end: Date
     let avg: Double
+    let rhr: Double?
     let ticks: [Date]
 
     var body: some View {
@@ -290,7 +292,7 @@ private struct BlockV3HRChart: View {
             let top: CGFloat = 24
             let bottom: CGFloat = 8
             let span: Double = max(end.timeIntervalSince(start), 1)
-            let zone: Double = StrainDayBuilder.zoneStarts[0]
+            let zone: Double = StrainDayBuilder.zoneStarts(rhr: rhr)[0]
             let bpms: [Double] = slices.map { $0.bpm }
             let dMin: Double = bpms.min() ?? 0
             let dMax: Double = bpms.max() ?? 1
