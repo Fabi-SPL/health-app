@@ -16,6 +16,7 @@ struct StrainV3View: View {
     @State private var starting = false
     @State private var startKey: String? = nil
     @State private var showStartSheet = false
+    @State private var reloadTask: Task<Void, Never>? = nil
     @Environment(\.scenePhase) private var scenePhase
 
     private static let modes: [String] = ["Rings", "River"]
@@ -93,14 +94,31 @@ struct StrainV3View: View {
         }
     }
 
+    @MainActor
     private func reload() async {
-        await model.load(day: selectedDay, engine: bleManager.healthEngine)
-        await refreshWorkouts()
+        if let t = reloadTask { await t.value; return }
+        let day = selectedDay
+        let t = Task { @MainActor in
+            if Calendar.current.isDateInToday(day), !bleManager.healthEngine.sleepDetected {
+                if let r = await bleManager.supabase.recomputeHealthMetrics() {
+                    bleManager.healthEngine.applyServerRecompute(r)
+                }
+            }
+            await model.load(day: day, engine: bleManager.healthEngine)
+            await refreshWorkouts()
+        }
+        reloadTask = t
+        await t.value
+        reloadTask = nil
     }
 
+    @MainActor
     private func refreshWorkouts() async {
-        await model.loadWorkouts()
-        openSession = await SupabaseClient.shared.workoutOpen()
+        let t = Task { @MainActor in
+            await model.loadWorkouts()
+            openSession = await SupabaseClient.shared.workoutOpen()
+        }
+        await t.value
     }
 
     // MARK: Day stepper

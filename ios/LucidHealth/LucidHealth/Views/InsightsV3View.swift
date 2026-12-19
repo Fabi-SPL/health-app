@@ -11,6 +11,7 @@ struct InsightsV3View: View {
     @State private var loaded = false
     @State private var showAlerts = false
     @State private var selectedNight: InsightsAlcoholNight? = nil
+    @State private var loadTask: Task<Void, Never>? = nil
     @Environment(\.scenePhase) private var scenePhase
 
     private static let ranges: [String] = ["7 days", "30 days", "90 days"]
@@ -63,16 +64,22 @@ struct InsightsV3View: View {
 
     @MainActor
     private func load() async {
-        async let metrics = InsightsLoader.fetchDays(limit: 130)
-        async let spirals = ExperimentalFeaturesService.shared.fetchSpiralAlerts(limit: 50)
-        async let tonightPlan = SupabaseClient.shared.fetchTonightPlan()
-        let m = await metrics
-        let s = await spirals
-        let t = await tonightPlan
-        days = m
-        alerts = s
-        plan = t
-        loaded = true
+        if let existing = loadTask { await existing.value; return }
+        let task = Task { @MainActor in
+            async let metrics = InsightsLoader.fetchDays(limit: 130)
+            async let spirals = ExperimentalFeaturesService.shared.fetchSpiralAlerts(limit: 50)
+            async let tonightPlan = SupabaseClient.shared.fetchTonightPlan()
+            let m = await metrics
+            let s = await spirals
+            let t = await tonightPlan
+            if !m.isEmpty || !self.loaded { self.days = m }
+            if !s.isEmpty || !self.loaded { self.alerts = s }
+            if let t { self.plan = t }
+            self.loaded = true
+        }
+        loadTask = task
+        await task.value
+        loadTask = nil
     }
 
     // MARK: Derived data

@@ -231,8 +231,22 @@ private final class HealthV3Store: ObservableObject {
     @Published var comp = HealthBody()
     @Published var biostate: ExperimentalFeaturesService.BiostateNow?
     @Published var biostateLoaded = false
+    private var refreshTask: Task<Void, Never>? = nil
+    private var hrCurveWindowStart: Date? = nil
 
-    var night: BoardNight { BoardNight(scores: scores) }
+    var night: BoardNight {
+        let shared = BoardStore.shared.night
+        if shared.loaded && !shared.isFallback { return shared }
+        return BoardNight(scores: scores)
+    }
+
+    var activeStages: [StageSegment] {
+        let shared = BoardStore.shared
+        if shared.night.loaded && !shared.night.isFallback && !shared.stages.isEmpty {
+            return shared.stages
+        }
+        return stages
+    }
 
     var window: (start: Date, end: Date)? {
         let n = night
@@ -241,28 +255,70 @@ private final class HealthV3Store: ObservableObject {
         return nil
     }
 
+    func refresh(pull: Bool, ble: BLEManager) async {
+        if let existing = refreshTask {
+            await existing.value
+            if !pull { return }
+        }
+        let task = Task { @MainActor in
+            if pull {
+                await BoardStore.shared.pullToRefresh(ble: ble)
+            } else {
+                await BoardStore.shared.refresh(force: false)
+            }
+            await self.load()
+        }
+        refreshTask = task
+        await task.value
+        if refreshTask == task { refreshTask = nil }
+    }
+
     func load() async {
         let client = SupabaseClient.shared
-        scores = await client.fetchLastScores()
+        if let sharedScores = BoardStore.shared.scores, !sharedScores.isEmpty {
+            scores = sharedScores
+        } else {
+            let fetched = await client.fetchLastScores()
+            if !fetched.isEmpty { scores = fetched }
+        }
         loaded = true
         guard let auth = await HealthV3Net.auth() else { return }
         async let nightRows = HealthV3Net.nights(auth)
         async let compRow = HealthV3Net.bodyComp(auth)
         async let weightRows = client.fetchWeightSeries(days: 60)
         async let restRow = client.fetchSleepRestlessness()
-        nights = await nightRows
-        comp = await compRow
-        weights = await weightRows
-        restlessness = await restRow
+        let gotNights = await nightRows
+        let gotComp = await compRow
+        let gotWeights = await weightRows
+        let gotRest = await restRow
+        if !gotNights.isEmpty { nights = gotNights }
+        if gotComp.weightKg != nil || gotComp.fatPct != nil || gotComp.leanKg != nil { comp = gotComp }
+        if !gotWeights.isEmpty { weights = gotWeights }
+        if let gotRest { restlessness = gotRest }
         if let w = window {
-            stages = StageSegment.build(from: await client.fetchSleepStages(start: w.start, end: w.end))
-            hrCurve = await HealthV3Net.hrCurve(auth, start: w.start, end: w.end, buckets: 24)
+            let shared = BoardStore.shared
+            if shared.night.start == w.start && !shared.stages.isEmpty {
+                stages = shared.stages
+            } else {
+                let segs = await client.fetchSleepStageSegments(start: w.start, end: w.end)
+                if !segs.isEmpty || stages.isEmpty { stages = segs }
+            }
+            let curve = await HealthV3Net.hrCurve(auth, start: w.start, end: w.end, buckets: 24)
+            if curve.compactMap({ $0 }).count >= 3 || hrCurveWindowStart != w.start {
+                hrCurve = curve
+                hrCurveWindowStart = w.start
+            }
         }
     }
 
     func loadBiostate() async {
-        biostate = await ExperimentalFeaturesService.shared.fetchBiostateNow()
-        biostateLoaded = true
+        let task = Task { @MainActor in
+            if let b = await ExperimentalFeaturesService.shared.fetchBiostateNow() {
+                self.biostate = b
+            }
+            self.biostateLoaded = true
+        }
+        await task.value
     }
 }
 
@@ -292,8 +348,11 @@ private func healthPresets(_ detector: String) -> [HealthPreset] {
 // MARK: - Screen
 
 struct HealthV3View: View {
+    var isSelected: Bool = true
     @EnvironmentObject private var bleManager: BLEManager
     @Environment(\.selectTab) private var selectTab
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var board = BoardStore.shared
     @StateObject private var store = HealthV3Store()
     @State private var segment: String
     @State private var showSleepSheet = false
@@ -301,7 +360,8 @@ struct HealthV3View: View {
 
     private let need = 8.0
 
-    init() {
+    init(isSelected: Bool = true) {
+        self.isSelected = isSelected
         _segment = State(initialValue: LucidScreen.current == .healthDetail ? "Heart" : "Sleep")
     }
 
@@ -319,11 +379,19 @@ struct HealthV3View: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 90)
                 }
-                .refreshable { await store.load() }
+                .refreshable { await store.refresh(pull: true, ble: bleManager) }
                 .task { await jumpToDetail(proxy) }
             }
         }
-        .task { await store.load() }
+        .task(id: isSelected) {
+            guard isSelected else { return }
+            await store.refresh(pull: false, ble: bleManager)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && isSelected {
+                Task { await store.refresh(pull: false, ble: bleManager) }
+            }
+        }
         .task(id: segment) {
             if segment == "Heart" { await store.loadBiostate() }
         }
@@ -371,7 +439,7 @@ struct HealthV3View: View {
     }
 
     private var sleepSheet: some View {
-        HealthSleepSheet(night: store.night, nights: store.nights, stages: store.stages,
+        HealthSleepSheet(night: store.night, nights: store.nights, stages: store.activeStages,
                          start: store.window?.start, end: store.window?.end, consistency: consistencyValue)
     }
 }
@@ -382,6 +450,12 @@ private extension HealthV3View {
     var sleepSegment: some View {
         VStack(spacing: 12) {
             sleepSummary
+            if let er = board.energy {
+                let warn = ((er.sleptBeforeWakeH ?? 8) + 0.6 < (er.needH ?? 8)) || ((er.clockOffsetH ?? 0) >= 1.0)
+                V3Callout(color: warn ? V3.amber : V3.energy,
+                          bold: warn ? "Body clock & sleep." : "Alertness on track.",
+                          rest: er.line)
+            }
             stagesCard
             heartOvernightCard
             weekCard
@@ -440,7 +514,7 @@ private extension HealthV3View {
         return Button { showSleepSheet = true } label: {
             V3Card {
                 V3CardHeader(title: "Stages", trailing: eff)
-                HealthStagesBlock(segments: store.stages, start: store.window?.start, end: store.window?.end,
+                HealthStagesBlock(segments: store.activeStages, start: store.window?.start, end: store.window?.end,
                                   mins: stageMins, height: 132, labels: true)
             }
         }
@@ -1309,8 +1383,12 @@ private struct HealthHypnogram: View {
                 let x0 = max(0, xPos(seg.start))
                 let x1 = min(w, xPos(seg.end))
                 if x1 <= x0 { continue }
-                let r = CGRect(x: x0, y: rowOf(seg.stage) * rh + (rh - barH) / 2, width: max(x1 - x0, 2), height: barH)
-                ctx.fill(Path(roundedRect: r, cornerRadius: min(4, barH / 2)), with: .color(healthStageColor(seg.stage)))
+                let noSignal = seg.stage == "gap" || (seg.isGap && seg.end.timeIntervalSince(seg.start) >= 180)
+                let h = noSignal ? max(barH * 0.45, 3) : barH
+                let y = rowOf(noSignal ? "light" : seg.stage) * rh + (rh - h) / 2
+                let r = CGRect(x: x0, y: y, width: max(x1 - x0, 2), height: h)
+                let fill = noSignal ? V3.t3.opacity(0.42) : healthStageColor(seg.stage)
+                ctx.fill(Path(roundedRect: r, cornerRadius: min(4, h / 2)), with: .color(fill))
             }
             if labels {
                 for (i, name) in HealthHypnogram.names.enumerated() {
@@ -1354,11 +1432,13 @@ private struct HealthStagesBlock: View {
 
     private func legend(_ m: HealthMins) -> some View {
         let asleep = m.deep + m.rem + m.light
+        let inBed = asleep + m.awake
         let deepPct = pct(m.deep, of: asleep)
         let remPct = pct(m.rem, of: asleep)
         let lightPct = pct(m.light, of: asleep)
+        let awakePct = pct(m.awake, of: inBed)
         let times = segments.filter { $0.stage == "awake" }.count
-        let awakeNote = times > 0 ? (times == 1 ? "1 time" : "\(times) times") : "\(pct(m.awake, of: asleep + m.awake))%"
+        let awakeNote = times > 0 ? "\(awakePct)% · \(times)x" : "\(awakePct)%"
         return HStack(alignment: .top, spacing: 8) {
             HealthLegendCell(dot: V3.deep, name: "Deep", value: V3Format.duration(minutes: m.deep),
                              note: "\(deepPct)%" + (deepPct < 13 ? " · low" : ""), noteColor: deepPct < 13 ? V3.amber : V3.green)

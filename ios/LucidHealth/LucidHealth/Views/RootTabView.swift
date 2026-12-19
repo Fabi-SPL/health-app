@@ -104,11 +104,11 @@ struct RootTabView: View {
     private func tabContent(_ tab: AppTab) -> some View {
         switch tab {
         case .today:
-            TodayV3View()
+            TodayV3View(isSelected: selectedTab == .today)
                 .environmentObject(bleManager)
                 .lucidRendered(.offline)
         case .health:
-            HealthV3View()
+            HealthV3View(isSelected: selectedTab == .health)
                 .environmentObject(bleManager)
         case .strain:
             StrainV3View()

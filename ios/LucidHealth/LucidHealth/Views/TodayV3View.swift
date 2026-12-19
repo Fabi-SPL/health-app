@@ -12,10 +12,15 @@ enum TodayV3SheetKind: String, Identifiable {
 }
 
 struct TodayV3View: View {
+    var isSelected: Bool = true
     @EnvironmentObject private var bleManager: BLEManager
 
+    init(isSelected: Bool = true) {
+        self.isSelected = isSelected
+    }
+
     var body: some View {
-        TodayV3Screen(ble: bleManager, engine: bleManager.healthEngine)
+        TodayV3Screen(ble: bleManager, engine: bleManager.healthEngine, isSelected: isSelected)
     }
 }
 
@@ -25,6 +30,7 @@ private let todayV3Range = " \u{2013} "
 private struct TodayV3Screen: View {
     @ObservedObject var ble: BLEManager
     @ObservedObject var engine: HealthEngine
+    var isSelected: Bool = true
     @ObservedObject private var store = BoardStore.shared
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("lucid_goback_handled_date") private var handledDate: String = ""
@@ -41,12 +47,14 @@ private struct TodayV3Screen: View {
     @State private var dayBattery: [StrainBatteryPoint] = []
     @State private var dayBatteryLive = false
     @State private var sheet: TodayV3SheetKind? = nil
+    @State private var loadTask: Task<Void, Never>? = nil
 
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
-    init(ble: BLEManager, engine: HealthEngine) {
+    init(ble: BLEManager, engine: HealthEngine, isSelected: Bool = true) {
         self.ble = ble
         self.engine = engine
+        self.isSelected = isSelected
     }
 
     var body: some View {
@@ -61,12 +69,15 @@ private struct TodayV3Screen: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 90)
             }
-            .refreshable { await load() }
+            .refreshable { await runLoad(pull: true) }
         }
-        .task { await load() }
+        .task(id: isSelected) {
+            guard isSelected else { return }
+            await runLoad(pull: !store.loadedOnce)
+        }
         .onReceive(tick) { d in now = d }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await load() } }
+            if phase == .active && isSelected { Task { await runLoad(pull: false) } }
         }
         .task { await openForScreenshot() }
         .sheet(item: $sheet) { (k: TodayV3SheetKind) in
@@ -224,41 +235,60 @@ extension TodayV3Screen {
         sheet = k
     }
 
-    func load() async {
+    @MainActor
+    func runLoad(pull: Bool) async {
+        if let existing = loadTask {
+            await existing.value
+            if !pull { return }
+        }
+        let task = Task { @MainActor in
+            await self.load(pull: pull)
+        }
+        loadTask = task
+        await task.value
+        if loadTask == task { loadTask = nil }
+    }
+
+    @MainActor
+    func load(pull: Bool = true) async {
         now = Date()
         await ble.syncTonightPlan()
-        tonight = await ble.supabase.fetchTonightPlan()
-        if !engine.sleepDetected {
-            if let r = await ble.supabase.recomputeHealthMetrics() { engine.applyServerRecompute(r) }
+        if let plan = await ble.supabase.fetchTonightPlan() { tonight = plan }
+        if pull {
+            await store.pullToRefresh(ble: ble)
+        } else {
+            await store.refresh(force: false)
+            await ble.refreshSmartWakeStatus()
         }
         if let bb = await ble.supabase.fetchBodyBatteryAnchor() { engine.bodyBattery = bb }
-        battery = await ble.supabase.fetchBodyBatterySeries()
-        await store.refresh(force: true)
+        let series = await ble.supabase.fetchBodyBatterySeries()
+        if !series.isEmpty { battery = series }
         now = Date()
         await loadModeData()
-        await ble.refreshSmartWakeStatus()
     }
 
     @MainActor
     func loadModeData() async {
         let h = Calendar.current.component(.hour, from: Date())
         if h >= 12 || h < 5 {
-            readiness = await SupabaseClient.shared.fetchSleepReadiness()
+            if let r = await SupabaseClient.shared.fetchSleepReadiness() { readiness = r }
         } else {
             readiness = nil
         }
         if h < 12, handledDate != todayKey, let s = engine.sleepStartTime {
-            backPlan = await SupabaseClient.shared.planBackToSleep(sleepStart: s)
+            if let bp = await SupabaseClient.shared.planBackToSleep(sleepStart: s) { backPlan = bp }
         } else {
             backPlan = nil
         }
         if let c = try? await SupabaseClient.shared.cutStatus() { cut = c }
-        yesterdayStrain = await fetchYesterdayStrain()
+        if let y = await fetchYesterdayStrain() { yesterdayStrain = y }
         let rhr: Double? = engine.baselineRHR > 30 ? engine.baselineRHR : nil
         let day = await StrainDayAPI.loadDay(day: Calendar.current.startOfDay(for: Date()),
                                              rhrFallback: rhr, monotonyFallback: nil, vo2Fallback: nil)
-        dayBattery = day.battery
-        dayBatteryLive = day.batteryLive
+        if !day.battery.isEmpty || dayBattery.isEmpty {
+            dayBattery = day.battery
+            dayBatteryLive = day.batteryLive
+        }
         if let s = day.serverStrain { engine.strainScore = (s * 10).rounded() / 10 }
     }
 
@@ -341,6 +371,7 @@ extension TodayV3Screen {
         VStack(spacing: 12) {
             dayHero
             if page == 1 { threeTiles }
+            energyCallout
             batteryCard
             vitalsGrid
             sleepCard
@@ -355,6 +386,7 @@ extension TodayV3Screen {
         VStack(spacing: 12) {
             morningHero
             morningCallout
+            energyCallout
             yesterdayCard
             nightCard
             tonightCard(showDrinking: false)
@@ -540,6 +572,21 @@ extension TodayV3Screen {
             } else {
                 V3Callout(color: r >= 34 ? V3.amber : V3.red, bold: "Recovery is \(zero(r)).", rest: "Go easy on the first hours.")
             }
+        }
+    }
+
+    @ViewBuilder
+    var energyCallout: some View {
+        if let er = store.energy {
+            let shortSleep = (er.sleptBeforeWakeH ?? 8) + 0.6 < (er.needH ?? 8)
+            let earlyClock = (er.clockOffsetH ?? 0) >= 1.0
+            let highDebt = (er.balance14nH ?? 0) > 1.5
+            let warn = shortSleep || earlyClock || highDebt
+            V3Callout(
+                color: warn ? V3.amber : V3.energy,
+                bold: warn ? "Body clock & sleep." : "Alertness on track.",
+                rest: er.line
+            )
         }
     }
 
@@ -1335,8 +1382,13 @@ private struct TodayV3Hypnogram: View {
     let start: Date
     let end: Date
 
-    private func lane(_ s: String) -> Int {
-        switch s {
+    private func isNoSignal(_ seg: StageSegment) -> Bool {
+        seg.stage == "gap" || (seg.isGap && seg.end.timeIntervalSince(seg.start) >= 180)
+    }
+
+    private func lane(_ seg: StageSegment) -> Int {
+        if isNoSignal(seg) { return 2 }
+        switch seg.stage {
         case "awake": return 0
         case "rem": return 1
         case "light": return 2
@@ -1344,8 +1396,9 @@ private struct TodayV3Hypnogram: View {
         }
     }
 
-    private func tint(_ s: String) -> Color {
-        switch s {
+    private func tint(_ seg: StageSegment) -> Color {
+        if isNoSignal(seg) { return V3.t3.opacity(0.42) }
+        switch seg.stage {
         case "awake": return V3.awake
         case "rem": return V3.rem
         case "light": return V3.lightSleep
@@ -1364,9 +1417,9 @@ private struct TodayV3Hypnogram: View {
             ZStack(alignment: .topLeading) {
                 ForEach(segments) { seg in
                     RoundedRectangle(cornerRadius: 3)
-                        .fill(tint(seg.stage))
-                        .frame(width: max(xFor(seg.end, geo.size.width) - xFor(seg.start, geo.size.width), 2), height: 16)
-                        .offset(x: xFor(seg.start, geo.size.width), y: CGFloat(lane(seg.stage)) * 22)
+                        .fill(tint(seg))
+                        .frame(width: max(xFor(seg.end, geo.size.width) - xFor(seg.start, geo.size.width), 2), height: isNoSignal(seg) ? 8 : 16)
+                        .offset(x: xFor(seg.start, geo.size.width), y: CGFloat(lane(seg)) * 22 + (isNoSignal(seg) ? 4 : 0))
                 }
             }
         }

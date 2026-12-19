@@ -15,6 +15,7 @@ struct ActivitiesV3View: View {
     @State private var detailTarget: SupabaseClient.WorkoutRecord? = nil
     @State private var showStart = false
     @State private var autoOpened = false
+    @State private var loadTask: Task<Void, Never>? = nil
 
     var body: some View {
         ZStack {
@@ -59,23 +60,31 @@ struct ActivitiesV3View: View {
         .lucidRendered(.activities)
     }
 
+    @MainActor
     private func load() async {
         if ActivityMock.active {
             workouts = ActivityMock.records()
             loaded = true
             return
         }
-        async let recent = SupabaseClient.shared.workoutRecent(limit: 30)
-        async let typeList = SupabaseClient.shared.fetchWorkoutTypes()
-        async let openNow = SupabaseClient.shared.workoutOpen()
-        let r = await recent
-        let t = await typeList
-        let o = await openNow
-        if Task.isCancelled { return }
-        workouts = r.sorted { $0.startedAt > $1.startedAt }
-        if !t.isEmpty { types = t }
-        openSession = o
-        loaded = true
+        if let existing = loadTask { await existing.value; return }
+        let task = Task { @MainActor in
+            async let recent = SupabaseClient.shared.workoutRecent(limit: 30)
+            async let typeList = SupabaseClient.shared.fetchWorkoutTypes()
+            async let openNow = SupabaseClient.shared.workoutOpen()
+            let r = await recent
+            let t = await typeList
+            let o = await openNow
+            if !r.isEmpty || !self.loaded {
+                self.workouts = r.sorted { $0.startedAt > $1.startedAt }
+            }
+            if !t.isEmpty { self.types = t }
+            self.openSession = o
+            self.loaded = true
+        }
+        loadTask = task
+        await task.value
+        loadTask = nil
     }
 
     private func autoOpenForScreenshot() async {

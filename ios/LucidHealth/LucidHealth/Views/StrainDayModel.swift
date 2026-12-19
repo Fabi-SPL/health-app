@@ -373,17 +373,13 @@ enum StrainDayAPI {
 
         var battery: [StrainBatteryPoint] = []
         var live = false
-        if isToday {
-            let series = await SupabaseClient.shared.fetchBodyBatterySeries()
-            lap("battery \(series.count) points")
-            let inWindow = series.filter { $0.at >= wake && $0.at <= end }.sorted { $0.at < $1.at }
-            let values = inWindow.map { $0.value }
-            if inWindow.count >= 12,
-               let hi = values.max(), let lo = values.min(),
-               hi - lo >= 8, hi > 6 {
-                battery = inWindow.map { StrainBatteryPoint(at: $0.at, value: $0.value) }
-                live = true
-            }
+        let series = await SupabaseClient.shared.fetchBodyBatterySeries(date: dayStart)
+        lap("battery \(series.count) points")
+        let inWindow = series.filter { $0.at >= wake.addingTimeInterval(-300) && $0.at <= end }.sorted { $0.at < $1.at }
+        let values = inWindow.map { $0.value }
+        if inWindow.count >= 2, let hi = values.max(), hi > 0 {
+            battery = inWindow.map { StrainBatteryPoint(at: $0.at, value: $0.value) }
+            live = true
         }
         if !live, let rec = out.recovery {
             battery = StrainDayBuilder.modelBattery(hr: hr, wake: wake, end: end, start: rec, rhr: rhrValue)
@@ -406,7 +402,7 @@ enum StrainDayAPI {
             out.dayStrain = server
             out.serverStrain = server
         }
-        out.zoneMinutes = StrainDayBuilder.zoneMinutes(hr: hr, wake: wake, end: end)
+        out.zoneMinutes = StrainDayBuilder.zoneMinutes(hr: hr, wake: wake, end: end, rhr: rhrValue)
         return out
     }
 }
@@ -420,10 +416,11 @@ fileprivate struct StrainSeg {
 }
 
 enum StrainDayBuilder {
-    static let zoneStarts: [Double] = [95, 115, 133, 152, 171]
+    static let maxHR: Double = 194
+    static let zoneReserveCuts: [Double] = [0.35, 0.55, 0.70, 0.85, 0.93]
 
     static func bucketTrimp(minutes: Double, bpm: Double, rhr: Double) -> Double {
-        let hrr = min(max((bpm - rhr) / (190 - rhr), 0), 1)
+        let hrr = min(max((bpm - rhr) / max(maxHR - rhr, 1), 0), 1)
         return minutes * hrr * 0.64 * exp(1.92 * hrr)
     }
 
@@ -709,15 +706,17 @@ enum StrainDayBuilder {
         return (out, total)
     }
 
-    static func zoneMinutes(hr: [StrainHRPoint], wake: Date, end: Date) -> [Double] {
+    static func zoneMinutes(hr: [StrainHRPoint], wake: Date, end: Date, rhr: Double = 51) -> [Double] {
         var z: [Double] = [0, 0, 0, 0, 0]
+        let span = max(maxHR - rhr, 1)
         for p in hr {
             let s = max(p.at, wake)
             let e = min(p.at.addingTimeInterval(900), end)
             let m = e.timeIntervalSince(s) / 60
             if m <= 0 { continue }
+            let pct = (p.bpm - rhr) / span
             var idx = -1
-            for k in 0..<zoneStarts.count where p.bpm >= zoneStarts[k] { idx = k }
+            for k in 0..<zoneReserveCuts.count where pct >= zoneReserveCuts[k] { idx = k }
             if idx >= 0 { z[idx] += m }
         }
         return z
@@ -734,36 +733,55 @@ final class StrainDayModel: ObservableObject {
     @Published private(set) var lastWorkout: SupabaseClient.WorkoutRecord? = nil
     @Published private(set) var workoutTypes: [SupabaseClient.WorkoutType] = []
     private var generation = 0
+    private var inflightTask: Task<Void, Never>? = nil
+    private var inflightDay: Date? = nil
 
     func load(day: Date, engine: HealthEngine) async {
+        if let existing = inflightTask, let d = inflightDay, Calendar.current.isDate(d, inSameDayAs: day) {
+            await existing.value
+            return
+        }
         generation += 1
         let mine = generation
-        loading = true
-        let rhr: Double? = engine.baselineRHR > 30 ? engine.baselineRHR : nil
-        let mono: Double? = engine.trainingMonotony > 0 ? engine.trainingMonotony : nil
-        let vo2: Double? = engine.vo2maxEstimate > 0 ? engine.vo2maxEstimate : nil
-        let t0 = Date()
-        let result = await StrainDayAPI.loadDay(day: day, rhrFallback: rhr, monotonyFallback: mono, vo2Fallback: vo2)
-        LucidScreen.trace("[Strain] loadDay \(StrainParse.dayKey(day)) took \(Int(Date().timeIntervalSince(t0) * 1000)) ms, \(result.hr.count) hr points, \(result.blocks.count) blocks, cancelled=\(Task.isCancelled) stale=\(mine != generation)")
-        if Task.isCancelled || mine != generation { return }
-        data = result
-        loading = false
+        inflightDay = day
+        let task = Task { @MainActor in
+            self.loading = true
+            defer { if self.generation == mine { self.loading = false } }
+            let rhr: Double? = engine.baselineRHR > 30 ? engine.baselineRHR : nil
+            let mono: Double? = engine.trainingMonotony > 0 ? engine.trainingMonotony : nil
+            let vo2: Double? = engine.vo2maxEstimate > 0 ? engine.vo2maxEstimate : nil
+            let t0 = Date()
+            let result = await StrainDayAPI.loadDay(day: day, rhrFallback: rhr, monotonyFallback: mono, vo2Fallback: vo2)
+            LucidScreen.trace("[Strain] loadDay \(StrainParse.dayKey(day)) took \(Int(Date().timeIntervalSince(t0) * 1000)) ms, \(result.hr.count) hr points, \(result.blocks.count) blocks, stale=\(mine != self.generation)")
+            if mine != self.generation { return }
+            if let prev = self.data, Calendar.current.isDate(prev.day, inSameDayAs: day), prev.hasHR, !result.hasHR {
+                return
+            }
+            self.data = result
+        }
+        inflightTask = task
+        await task.value
+        if inflightTask == task { inflightTask = nil }
     }
 
     func loadWorkouts() async {
-        async let recentTask = SupabaseClient.shared.workoutRecent(limit: 60)
-        async let typesTask = SupabaseClient.shared.fetchWorkoutTypes()
-        let recent = await recentTask
-        let types = await typesTask
-        if Task.isCancelled { return }
-        let sorted = recent.sorted { $0.startedAt > $1.startedAt }
-        let rideList = sorted.filter { r in
-            let l = r.label.lowercased()
-            return (l.contains("ride") || l.contains("motor")) && !l.contains("cardio")
+        let task = Task { @MainActor in
+            async let recentTask = SupabaseClient.shared.workoutRecent(limit: 60)
+            async let typesTask = SupabaseClient.shared.fetchWorkoutTypes()
+            let recent = await recentTask
+            let types = await typesTask
+            if !recent.isEmpty {
+                let sorted = recent.sorted { $0.startedAt > $1.startedAt }
+                let rideList = sorted.filter { r in
+                    let l = r.label.lowercased()
+                    return (l.contains("ride") || l.contains("motor")) && !l.contains("cardio")
+                }
+                self.rides = Array(rideList.prefix(5))
+                self.lastWorkout = sorted.first
+            }
+            if !types.isEmpty { self.workoutTypes = types }
         }
-        rides = Array(rideList.prefix(5))
-        lastWorkout = sorted.first
-        workoutTypes = types
+        await task.value
     }
 
     func workoutType(for chip: String) -> SupabaseClient.WorkoutType? {

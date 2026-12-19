@@ -119,7 +119,8 @@ extension HealthEngine {
 
         let hrv = currentRMSSD > 0 ? currentRMSSD : baselineHRV
         let hour = Calendar.current.component(.hour, from: Date())
-        let isSleepWindow = hour >= 21 || hour < 9
+        let isSleepWindow = hour >= 21 || hour < 12
+        let isAfternoonDaytime = hour >= 12 && hour < 21
 
         // IMU enhancement — moved up so sustained-movement counter sees current state.
         let hasIMU = !recentAccel.isEmpty
@@ -210,7 +211,10 @@ extension HealthEngine {
             // into "asleep" at 21:07 and never released (Jul 14: called HR 112
             // "light sleep"). Only a genuine 10-min sustained elevation wakes.
         } else {
-            if avgHR > sleepThreshold || hrSD > 8 {
+            if isAfternoonDaytime {
+                sustainedLowHRMinutes = 0
+                newStage = .awake
+            } else if avgHR > sleepThreshold || hrSD > 8 {
                 newStage = .awake
             } else if !isSleepWindow && !sleepSustained {
                 newStage = .awake
@@ -310,24 +314,11 @@ extension HealthEngine {
                 let wakeHour = Calendar.current.component(.hour, from: Date())
                 print("[WakeUp] Detected at \(wakeHour):00! \(previousStage.rawValue) → Awake")
 
-                if wakeHour >= 5 && wakeHour < 12 {
-                    // v-P1 post-wake-copy fix — stamp sleepEndTime directly instead
-                    // of relying solely on the callback consumer (BLEManager's
-                    // onWakeUpDetected closure) to do it as a side effect. That
-                    // worked only because BLEManager happens to be the sole
-                    // registered consumer today; this makes it an enforced
-                    // contract, not an implicit one, so every "keep sleeping /
-                    // wake at X" surface gated on sleepEndTime clears immediately
-                    // even if the callback registration is ever skipped/reordered.
+                if wakeHour >= 5 && wakeHour < 15 {
                     self.sleepEndTime = Date()
                     self.wakeUpCallback?()
-
-                    var cal = Calendar.current
-                    cal.timeZone = .current
-                    if let tonight9pm = cal.date(bySettingHour: 21, minute: 0, second: 0, of: Date()) {
-                        self.wakeUpLockUntil = tonight9pm
-                        print("[WakeUp] Morning wake — sleep locked until 9pm")
-                    }
+                    self.lockDaytimeWakeUntilTonight()
+                    print("[WakeUp] Morning wake — sleep locked until 9pm")
                 } else {
                     self.markSleepEnd()
                     print("[WakeUp] Nap/evening wake — session ended, sleep can restart")
@@ -565,50 +556,32 @@ extension HealthEngine {
             name: .lucidStopAlarm, object: nil,
             userInfo: ["source": "im_awake_button"]
         )
-        // Only meaningful while sleep is currently detected. Otherwise no-op.
-        guard sleepDetected || sleepStartTime != nil else {
+        let wakeHour = Calendar.current.component(.hour, from: Date())
+        let canCloseMorning = wakeHour >= 4 && wakeHour < 21
+        guard sleepDetected || sleepStartTime != nil || canCloseMorning else {
             print("[ManualWake] No sleep session active — ignored")
             return
         }
-        // Idempotency guard (v-P0 wake-lifecycle fix) — sleepDetected is cleared
-        // by this function but sleepStartTime is NOT (by design: only
-        // computeSleepScore(), via markSleepEnd()/gap-replay, resets it for the
-        // next night). Without this, a stray second call — a re-tap race, or a
-        // future extra call site — passes the guard above on sleepStartTime
-        // alone and re-fires the server recompute RPC + re-stamps
-        // wakeUpLockUntil. Session already closed this cycle == sleepEndTime
-        // stamped and sleepDetected already false.
-        if sleepEndTime != nil && !sleepDetected {
+        if sleepEndTime != nil && !sleepDetected && wakeUpLockUntil != nil {
             print("[ManualWake] Session already closed — ignored")
             return
         }
         print("[ManualWake] User tapped I'm awake — forcing wake-up")
 
-        // Local: just stamp the wake time. Sleep-stage minute counts in memory
-        // are now ground-truth ONLY for the live UI; the persisted daily
-        // numbers come from pg_recompute.
         sleepEndTime = Date()
+        lockDaytimeWakeUntilTonight()
 
-        // Server-side authoritative recompute. Fire-and-forget — UI updates
-        // when the RPC returns. If offline, pg_cron at 05:00 UTC tomorrow
-        // will compute today's metrics during its run.
         Task { [weak self] in
             guard let self = self else { return }
             if let result = await self.debugSupabase?.recomputeHealthMetrics() {
                 await MainActor.run {
                     self.applyServerRecompute(result)
                 }
+                await BoardStore.shared.refresh(force: true)
                 print("[ManualWake] Server recompute → recovery=\(Int(result.recovery)) sleepScore=\(Int(result.sleepScore)) sleepHours=\(result.sleepHours)")
             } else {
                 print("[ManualWake] Server recompute failed — keeping local in-memory values")
             }
-        }
-
-        // Match the auto-wake morning lock: prevent re-detection until 9pm.
-        var cal = Calendar.current
-        cal.timeZone = .current
-        if let tonight9pm = cal.date(bySettingHour: 21, minute: 0, second: 0, of: Date()) {
-            wakeUpLockUntil = tonight9pm
         }
 
         DispatchQueue.main.async {

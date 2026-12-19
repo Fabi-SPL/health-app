@@ -2807,9 +2807,8 @@ class BLEManager: NSObject, ObservableObject {
             CBConnectPeripheralOptionNotifyOnNotificationKey: true
         ]
 
-        // iOS 17+ auto-reconnect option
         if #available(iOS 17.0, *) {
-            options["kCBConnectOptionEnableAutoReconnect"] = true
+            options[CBConnectPeripheralOptionEnableAutoReconnect] = true
         }
 
         centralManager.connect(peripheral, options: options)

@@ -622,41 +622,15 @@ class SupabaseClient {
                 // sleep_start, sleep_end, sleep_efficiency_pct, hrv_avg, resting_hr,
                 // readiness_level, readiness_score, source, body_battery,
                 // skin_temp, alcohol_impact — owned by pg_recompute.
+                // Device-only side-channels; load, autonomic, sleep, recovery, and battery are server-owned.
                 var body: [String: Any] = [:]
-                if strainScore > 0 { body["strain_score"] = round(strainScore * 10) / 10 }
-                if respiratoryRate > 0 { body["respiratory_rate"] = round(respiratoryRate * 10) / 10 }
-                // v152: skin_temp is server-owned via clean_skin_temp_day() (range
-                // gate + cross-day slew reject). The raw strap value written from
-                // here was overwriting the cleaned one.
-                if strainPhysical >= 0 { body["strain_physical"] = round(strainPhysical * 10) / 10 }
-                if strainStress >= 0 { body["strain_stress"] = round(strainStress * 10) / 10 }
-                if strainAutonomic >= 0 { body["strain_autonomic"] = round(strainAutonomic * 10) / 10 }
-
-                // Health Intelligence v2
-                if sdnnAvg > 0 { body["sdnn_avg"] = round(sdnnAvg * 10) / 10 }
-                if pnn50Avg > 0 { body["pnn50_avg"] = round(pnn50Avg * 10) / 10 }
-                if dfaAlpha1Avg > 0 { body["dfa_alpha1_avg"] = round(dfaAlpha1Avg * 100) / 100 }
-                if cognitiveCapacity > 0 {
-                    body["cognitive_capacity_score"] = round(cognitiveCapacity)
-                    body["cognitive_label"] = cognitiveLabel
-                }
                 if illnessRisk > 0 { body["illness_risk"] = illnessRisk }
                 if let alert = illnessAlert { body["illness_alert"] = alert }
-                if trainingMonotony > 0 { body["training_monotony"] = round(trainingMonotony * 100) / 100 }
-                if trainingStrain > 0 { body["training_strain"] = round(trainingStrain * 10) / 10 }
-                if acwr > 0 { body["acwr"] = round(acwr * 100) / 100 }
                 // v121: do NOT write body_battery — the server owns this column now
                 // (reservoir + live drain). The app writing its on-device value was
                 // overwriting the correct server value. Read-only from here.
 
                 // Quick-win health experiments (Apr 2026)
-                if poincaréSD1 > 0 { body["poincare_sd1"] = round(poincaréSD1 * 10) / 10 }
-                if poincaréSD2 > 0 { body["poincare_sd2"] = round(poincaréSD2 * 10) / 10 }
-                if poincaréRatio > 0 { body["poincare_ratio"] = round(poincaréRatio * 100) / 100 }
-                if nocturnalHRDip != 0 { body["nocturnal_hr_dip"] = round(nocturnalHRDip * 10) / 10 }
-                if sleepFragmentation > 0 { body["sleep_fragmentation"] = round(sleepFragmentation * 10) / 10 }
-                if sleepDebt > 0 { body["sleep_debt_hours"] = round(sleepDebt * 10) / 10 }
-                if vo2max > 0 { body["vo2max_estimate"] = round(vo2max * 10) / 10 }
                 if overtrainingRisk != "None" { body["overtraining_risk"] = overtrainingRisk }
                 // alcohol_impact is server-owned (audit #39 guard against clearing a
                 // real flag). The device wrote an RMSSD-depression percentage into a
@@ -711,9 +685,24 @@ class SupabaseClient {
         let remMin: Double
         let lightMin: Double
         let awakeMin: Double
+        var strainScore: Double? = nil
+        var bodyBattery: Double? = nil
         // BLEManager's log lines still read plain numbers; nothing renders these two.
         var recovery: Double { lastNightRecovery ?? 0 }
         var sleepHours: Double { lastNightSleepHours ?? 0 }
+    }
+
+    struct EnergyRead: Equatable {
+        let day: String
+        let line: String
+        let firstWake: String?
+        let clockOffsetH: Double?
+        let sleptBeforeWakeH: Double?
+        let backAsleepH: Double?
+        let needH: Double?
+        let balance14nH: Double?
+        let foggyMin: Int?
+        let lowestAt: String?
     }
 
     @discardableResult
@@ -723,6 +712,8 @@ class SupabaseClient {
             guard let token = accessToken else { return nil }
 
             let dateFmt = DateFormatter()
+            dateFmt.locale = Locale(identifier: "en_US_POSIX")
+            dateFmt.timeZone = TimeZone(identifier: "Europe/Berlin")
             dateFmt.dateFormat = "yyyy-MM-dd"
             let body: [String: Any] = [
                 "p_user_id": userId,
@@ -769,9 +760,12 @@ class SupabaseClient {
             let remMin     = (row["rem_sleep_min"]   as? NSNumber)?.doubleValue ?? 0
             let lightMin   = (row["light_sleep_min"] as? NSNumber)?.doubleValue ?? 0
             let awakeMin   = (row["awake_min"]       as? NSNumber)?.doubleValue ?? 0
+            let strain     = (row["strain_score"]    as? NSNumber)?.doubleValue
+            let battery    = (row["body_battery"]    as? NSNumber)?.doubleValue
             log("recompute_health_metrics → recovery=\(recovery.map { String(Int($0)) } ?? "none") sleepScore=\(Int(sleepScore)) sleepHours=\(sleepHours.map { String($0) } ?? "none") D=\(Int(deepMin)) R=\(Int(remMin)) L=\(Int(lightMin)) A=\(Int(awakeMin))")
             return ServerRecompute(lastNightRecovery: recovery, sleepScore: sleepScore, lastNightSleepHours: sleepHours,
-                                   deepMin: deepMin, remMin: remMin, lightMin: lightMin, awakeMin: awakeMin)
+                                   deepMin: deepMin, remMin: remMin, lightMin: lightMin, awakeMin: awakeMin,
+                                   strainScore: strain, bodyBattery: battery)
         } catch {
             log("recompute_health_metrics error: \(error.localizedDescription)")
             return nil
@@ -1294,11 +1288,18 @@ class SupabaseClient {
 
     /// Fetch the smooth 24h body-battery curve (server-reconstructed from realtime HR).
     /// Returns [] on failure — the hero just hides the chart, the big number still shows.
-    func fetchBodyBatterySeries() async -> [BodyBatteryPoint] {
+    func fetchBodyBatterySeries(date: Date? = nil) async -> [BodyBatteryPoint] {
         do {
             try await ensureAuth()
             guard let token = accessToken else { return [] }
-            let body: [String: Any] = ["p_user_id": userId]
+            var body: [String: Any] = ["p_user_id": userId]
+            if let date {
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.timeZone = TimeZone(identifier: "Europe/Berlin")
+                df.dateFormat = "yyyy-MM-dd"
+                body["p_date"] = df.string(from: date)
+            }
             let url = URL(string: "\(baseURL)/rest/v1/rpc/body_battery_series")!
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
@@ -2591,6 +2592,95 @@ class SupabaseClient {
             log("Activity update error: \(error.localizedDescription)")
             return false
         }
+    }
+
+    func fetchEnergyRead(date: Date = Date()) async -> EnergyRead? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken else { return nil }
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(identifier: "Europe/Berlin")
+            df.dateFormat = "yyyy-MM-dd"
+            let day = df.string(from: date)
+            let body: [String: Any] = ["p_user": userId, "p_day": day]
+            let url = URL(string: "\(baseURL)/rest/v1/rpc/energy_read")!
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code < 300 else { return nil }
+            let obj: [String: Any]?
+            if let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] { obj = arr.first }
+            else { obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] }
+            guard let p = obj, (p["status"] as? String) == "ok",
+                  let line = p["line"] as? String, !line.isEmpty else { return nil }
+            return EnergyRead(
+                day: (p["day"] as? String) ?? day,
+                line: line,
+                firstWake: p["first_wake"] as? String,
+                clockOffsetH: (p["clock_offset_h"] as? NSNumber)?.doubleValue,
+                sleptBeforeWakeH: (p["slept_before_first_wake_h"] as? NSNumber)?.doubleValue,
+                backAsleepH: (p["back_asleep_h"] as? NSNumber)?.doubleValue,
+                needH: (p["need_h"] as? NSNumber)?.doubleValue,
+                balance14nH: (p["balance_14n_h"] as? NSNumber)?.doubleValue,
+                foggyMin: (p["foggy_min"] as? NSNumber)?.intValue,
+                lowestAt: p["lowest_at"] as? String
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// Authoritative server sleep segments from sleep_stage_segments(), matching health_metrics stage minutes 1:1.
+    func fetchSleepStageSegments(start: Date, end: Date) async -> [StageSegment] {
+        guard end > start else { return [] }
+        do {
+            try await ensureAuth()
+            if let token = accessToken {
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.timeZone = TimeZone(identifier: "Europe/Berlin")
+                df.dateFormat = "yyyy-MM-dd"
+                let body: [String: Any] = ["p_user_id": userId, "p_target_date": df.string(from: end)]
+                if let url = URL(string: "\(baseURL)/rest/v1/rpc/sleep_stage_segments") {
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.setValue(anonKey, forHTTPHeaderField: "apikey")
+                    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                    let (data, resp) = try await session.data(for: req)
+                    if (resp as? HTTPURLResponse)?.statusCode ?? 500 < 300,
+                       let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                       !rows.isEmpty {
+                        let isoFrac = ISO8601DateFormatter()
+                        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                        let isoPlain = ISO8601DateFormatter()
+                        isoPlain.formatOptions = [.withInternetDateTime]
+                        var segs: [StageSegment] = []
+                        for row in rows {
+                            guard let sStr = row["start_at"] as? String,
+                                  let eStr = row["end_at"] as? String,
+                                  let st = row["stage"] as? String,
+                                  let s = isoFrac.date(from: sStr) ?? isoPlain.date(from: sStr),
+                                  let e = isoFrac.date(from: eStr) ?? isoPlain.date(from: eStr),
+                                  e > s else { continue }
+                            let gap = (row["is_gap"] as? Bool) ?? (st == "gap")
+                            segs.append(StageSegment(stage: st.lowercased(), start: s, end: e, isGap: gap))
+                        }
+                        if !segs.isEmpty { return segs }
+                    }
+                }
+            }
+        } catch {
+            log("sleep_stage_segments fallback: \(error.localizedDescription)")
+        }
+        return StageSegment.build(from: await fetchSleepStages(start: start, end: end))
     }
 
     /// Read-only: the live sleep stage of each reading in one window, oldest first.

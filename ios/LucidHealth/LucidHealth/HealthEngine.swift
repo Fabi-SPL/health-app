@@ -271,7 +271,35 @@ class HealthEngine: ObservableObject {
     // awake-low-activity HR, leaving HR-only wake detection blind.
     var sustainedMovementMinutes: Double = 0
     var lastSleepCheckTime: Date?
-    var wakeUpLockUntil: Date?
+    var wakeUpLockUntil: Date? {
+        get {
+            let t = UserDefaults.standard.double(forKey: "lucid_wakeup_lock_until")
+            return t > 0 ? Date(timeIntervalSince1970: t) : nil
+        }
+        set {
+            if let d = newValue {
+                UserDefaults.standard.set(d.timeIntervalSince1970, forKey: "lucid_wakeup_lock_until")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "lucid_wakeup_lock_until")
+            }
+        }
+    }
+
+    func lockDaytimeWakeUntilTonight() {
+        var cal = Calendar.current
+        cal.timeZone = TimeZone(identifier: "Europe/Berlin") ?? .current
+        let now = Date()
+        let h = cal.component(.hour, from: now)
+        guard h >= 5 && h < 21 else { return }
+        if let tonight9pm = cal.date(bySettingHour: 21, minute: 0, second: 0, of: now) {
+            if wakeUpLockUntil == nil || (wakeUpLockUntil ?? .distantPast) < tonight9pm {
+                wakeUpLockUntil = tonight9pm
+            }
+        }
+        sleepDetected = false
+        currentSleepStage = .awake
+        sustainedLowHRMinutes = 0
+    }
     /// Alcohol-recovery night (Smart Alarm Module 7). Set by the tonight-plan
     /// sync. When active, the wake window is overridden to a humane late window
     /// (server plan, default 09:00–12:00) and the gate is more conservative so
@@ -684,6 +712,7 @@ class HealthEngine: ObservableObject {
                     // stage bar normalised over a total that excluded it and
                     // inflated every stage percentage.
                     if let awake = scores["awake_min"], awake > 0 { self.stageMinutes[.awake] = awake }
+                    self.lockDaytimeWakeUntilTonight()
                     print("[Health] Restored sleep from server: \(String(format: "%.1f", hours))h (D:\(Int(scores["deep_min"] ?? 0))m R:\(Int(scores["rem_min"] ?? 0))m L:\(Int(scores["light_min"] ?? 0))m A:\(Int(scores["awake_min"] ?? 0))m)")
                 }
                 if let s = scores["strain"], s > 0, !isFallback {
@@ -1202,7 +1231,10 @@ class HealthEngine: ObservableObject {
         else { recoveryLabel = "Red" }
         UserDefaults.standard.set(recovery, forKey: recoveryScoreTodayKey)
         if result.sleepScore > 0 { sleepScore = round(result.sleepScore) }
-        if let hours = result.lastNightSleepHours, hours > 0 { sleepDurationHours = round(hours * 10) / 10 }
+        if let hours = result.lastNightSleepHours, hours > 0 {
+            sleepDurationHours = round(hours * 10) / 10
+            lockDaytimeWakeUntilTonight()
+        }
         // v-fix: server is authoritative for stage minutes since v176 — the
         // on-device live accumulator (SleepEngine.detectSleepStage) is a
         // real-time approximation only, and its ".light" fallback under

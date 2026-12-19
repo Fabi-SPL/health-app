@@ -246,6 +246,7 @@ struct StageSegment: Identifiable {
     let stage: String
     let start: Date
     let end: Date
+    var isGap: Bool = false
 
     static func build(from raw: [(time: Date, stage: String)]) -> [StageSegment] {
         guard let first = raw.first else { return [] }
@@ -294,10 +295,14 @@ final class BoardStore: ObservableObject {
     @Published var scores: [String: Double]? = BoardStore.cachedScores()
     @Published var metrics: [DailyMetric] = []
     @Published var stages: [StageSegment] = []
+    @Published var energy: SupabaseClient.EnergyRead? = nil
     @Published var meals: [FoodEntry] = []
     @Published var mealsFailed = false
     @Published var loadedOnce = false
+    @Published var isRefreshing = false
+    @Published var lastSyncedAt: Date? = nil
     private var inflight: Task<Void, Never>?
+    private var pullInflight: Task<Void, Never>?
     private var lastLoad: Date?
     private var scoresDay: String? = UserDefaults.standard.string(forKey: BoardStore.cacheDayKey)
     private var stagesStart: Date?
@@ -311,6 +316,27 @@ final class BoardStore: ObservableObject {
 
     func lastFullDays(_ n: Int) -> [DailyMetric] {
         Array(metrics.filter { $0.recovery != nil }.sorted { $0.date < $1.date }.suffix(n))
+    }
+
+    /// Coordinated pull-to-refresh shared across Today and Health, shielded from SwiftUI .refreshable task cancellation.
+    func pullToRefresh(ble: BLEManager) async {
+        if let p = pullInflight { await p.value; return }
+        let p = Task { @MainActor in
+            self.isRefreshing = true
+            defer { self.isRefreshing = false }
+            if !ble.healthEngine.sleepDetected {
+                if let r = await ble.supabase.recomputeHealthMetrics() {
+                    ble.healthEngine.applyServerRecompute(r)
+                    if let s = r.strainScore, s > 0 { ble.healthEngine.strainScore = (s * 10).rounded() / 10 }
+                    if let b = r.bodyBattery, b > 0 { ble.healthEngine.bodyBattery = b }
+                }
+            }
+            await self.refresh(force: true)
+            await ble.refreshSmartWakeStatus()
+        }
+        pullInflight = p
+        await p.value
+        pullInflight = nil
     }
 
     /// One load at a time, run outside the caller's task: a view's .task is cancelled when the app comes back
@@ -343,12 +369,13 @@ final class BoardStore: ObservableObject {
         }
         let n = BoardNight(scores: scores)
         if let a = n.start, let b = n.end, b > a {
-            let raw = await client.fetchSleepStages(start: a, end: b)
-            // Another night's stages never sit under this night's times; a failed fetch keeps this night's.
-            if !raw.isEmpty || stagesStart != a { stages = StageSegment.build(from: raw); stagesStart = a }
+            let segs = await client.fetchSleepStageSegments(start: a, end: b)
+            if !segs.isEmpty || stagesStart != a { stages = segs; stagesStart = a }
+            if let er = await client.fetchEnergyRead(date: b) { energy = er }
         } else {
             stages = []
             stagesStart = nil
+            energy = nil
         }
         do {
             meals = try await client.fetchRecentFoodEntries(limit: 30)
@@ -356,7 +383,11 @@ final class BoardStore: ObservableObject {
         } catch {
             mealsFailed = meals.isEmpty
         }
-        if gotScores && gotMetrics { lastLoad = Date() }
+        if gotScores && gotMetrics {
+            let now = Date()
+            lastLoad = now
+            lastSyncedAt = now
+        }
         loadedOnce = true
     }
 

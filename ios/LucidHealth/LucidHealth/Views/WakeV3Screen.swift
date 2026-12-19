@@ -110,7 +110,7 @@ struct WakeV3Screen: View {
         .task {
             await store.refresh()
             if let s = engine.sleepStartTime, let f = fireDate, f > s {
-                liveSegments = StageSegment.build(from: await SupabaseClient.shared.fetchSleepStages(start: s, end: f))
+                liveSegments = await SupabaseClient.shared.fetchSleepStageSegments(start: s, end: f)
             }
         }
         .lucidRendered(.wake)
