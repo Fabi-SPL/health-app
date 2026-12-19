@@ -321,6 +321,9 @@ final class BoardStore: ObservableObject {
     @Published var metrics: [DailyMetric] = []
     @Published var stages: [StageSegment] = []
     @Published var energy: SupabaseClient.EnergyRead? = nil
+    @Published var life: SupabaseClient.LifeReadSnapshot? = BoardStore.initialLife()
+    @Published var lifeBusy = false
+    @Published var lastCorrectedKind: String? = nil
     @Published var meals: [FoodEntry] = []
     @Published var mealsFailed = false
     @Published var loadedOnce = false
@@ -332,6 +335,15 @@ final class BoardStore: ObservableObject {
     private var lastLoad: Date?
     private var scoresDay: String? = UserDefaults.standard.string(forKey: BoardStore.cacheDayKey)
     private var stagesStart: Date?
+
+    private static func initialLife() -> SupabaseClient.LifeReadSnapshot? {
+        #if DEBUG
+        if LucidScreen.forceOffline && LucidScreen.current != .offline {
+            return SupabaseClient.debugOfflineLifePreview()
+        }
+        #endif
+        return nil
+    }
 
     var night: BoardNight { BoardNight(scores: scores) }
 
@@ -412,6 +424,9 @@ final class BoardStore: ObservableObject {
             stagesStart = nil
             energy = nil
         }
+        if let lr = await client.fetchLifeRead(days: 950) {
+            life = lr
+        }
         do {
             meals = try await client.fetchRecentFoodEntries(limit: 30)
             mealsFailed = false
@@ -427,6 +442,32 @@ final class BoardStore: ObservableObject {
             refreshError = scores != nil ? "Couldn't refresh — showing last synced data" : "Couldn't reach server"
         }
         loadedOnce = true
+    }
+
+    func submitFeltCheckin(energy level: Int) async {
+        guard !lifeBusy else { return }
+        lifeBusy = true
+        defer { lifeBusy = false }
+        let client = SupabaseClient.shared
+        if let updated = await client.logFeltCheckin(energy: level) {
+            life?.today = updated
+            if let lr = await client.fetchLifeRead(days: 950) { life = lr }
+            if let end = night.end, let er = await client.fetchEnergyRead(date: end) { energy = er }
+        }
+    }
+
+    func submitVerdictCorrection(kind: String) async {
+        guard !lifeBusy else { return }
+        lifeBusy = true
+        defer { lifeBusy = false }
+        let client = SupabaseClient.shared
+        let day = life?.today.metricDate
+        if let updated = await client.submitLifeVerdictCorrection(date: day, kind: kind) {
+            lastCorrectedKind = kind
+            life?.today = updated
+            if let lr = await client.fetchLifeRead(days: 950) { life = lr }
+            if let end = night.end, let er = await client.fetchEnergyRead(date: end) { energy = er }
+        }
     }
 
     /// The app lives for days over BLE, so yesterday's row stops reading as last night once the Berlin day
@@ -1842,6 +1883,114 @@ struct BoardInsightsTop: View {
             }
             .padding(16)
             .background(RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous).fill(DS.Colors.raised))
+        }
+    }
+}
+
+// MARK: - V3 Whole-Life shared controls (v259)
+
+func v3LifeColor(_ score: Int) -> Color {
+    score >= 67 ? V3.green : (score >= 38 ? V3.amber : V3.red)
+}
+
+struct V3LifeCauseBar: View {
+    let acutePct: Int
+    let weekPct: Int
+    let chronicPct: Int
+    var height: CGFloat = 8
+
+    var body: some View {
+        let total = max(1, acutePct + weekPct + chronicPct)
+        GeometryReader { g in
+            let gaps: CGFloat = (acutePct > 0 ? 1 : 0) + (weekPct > 0 ? 1 : 0) + (chronicPct > 0 ? 1 : 0) > 1 ? 4 : 0
+            let avail = max(0, g.size.width - gaps)
+            HStack(spacing: 2) {
+                if acutePct > 0 {
+                    Capsule().fill(V3.heart)
+                        .frame(width: max(height, avail * CGFloat(acutePct) / CGFloat(total)))
+                }
+                if weekPct > 0 {
+                    Capsule().fill(V3.amber)
+                        .frame(width: max(height, avail * CGFloat(weekPct) / CGFloat(total)))
+                }
+                if chronicPct > 0 {
+                    Capsule().fill(V3.sleep)
+                        .frame(width: max(height, avail * CGFloat(chronicPct) / CGFloat(total)))
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+struct V3LifeFeltPicker: View {
+    let selected: Int?
+    let busy: Bool
+    let onSelect: (Int) -> Void
+
+    private static let items: [(level: Int, word: String)] = [
+        (1, "Dead"),
+        (2, "Low"),
+        (3, "Okay"),
+        (4, "Good"),
+        (5, "Sharp")
+    ]
+
+    private func tone(_ level: Int) -> Color {
+        switch level {
+        case 1, 2: return V3.red
+        case 3: return V3.amber
+        default: return V3.green
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("How do you feel?")
+                    .font(V3Font.text(12, .semibold))
+                    .foregroundStyle(V3.t2)
+                Spacer(minLength: 8)
+                if busy {
+                    Text("Saving")
+                        .font(V3Font.text(11, .semibold))
+                        .foregroundStyle(V3.t2)
+                } else if let s = selected, let label = Self.items.first(where: { $0.level == s })?.word {
+                    Text("Logged: \(label)")
+                        .font(V3Font.text(11, .semibold))
+                        .foregroundStyle(tone(s))
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach(Self.items, id: \.level) { item in
+                    let on = selected == item.level
+                    let c = tone(item.level)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onSelect(item.level)
+                    } label: {
+                        VStack(spacing: 1) {
+                            Text("\(item.level)")
+                                .font(V3Font.num(13, .bold))
+                                .foregroundStyle(on ? c : V3.t1)
+                            Text(item.word)
+                                .font(V3Font.text(10, .semibold))
+                                .foregroundStyle(on ? V3.t1 : V3.t2)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(on ? c.opacity(0.16) : V3.card2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(on ? c : Color.clear, lineWidth: 1.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                }
+            }
         }
     }
 }

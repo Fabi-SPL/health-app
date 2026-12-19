@@ -33,6 +33,7 @@ private struct TodayV3Screen: View {
     var isSelected: Bool = true
     @ObservedObject private var store = BoardStore.shared
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.selectTab) private var selectTab
     @AppStorage("lucid_goback_handled_date") private var handledDate: String = ""
     @AppStorage("lucid_awake_tap_date") private var awakeTapDate: String = ""
 
@@ -377,6 +378,7 @@ extension TodayV3Screen {
             dayHero
             if page == 1 { threeTiles }
             energyCallout
+            lifeTankCard
             batteryCard
             vitalsGrid
             sleepCard
@@ -392,6 +394,7 @@ extension TodayV3Screen {
             morningHero
             morningCallout
             energyCallout
+            lifeTankCard
             yesterdayCard
             nightCard
             tonightCard(showDrinking: false)
@@ -1924,5 +1927,109 @@ private struct TodayV3CycleStrip: View {
             strip(geo.size.width)
         }
         .frame(height: boxH)
+    }
+}
+
+// MARK: - Whole-Life Tank Card (v259)
+
+extension TodayV3Screen {
+    @ViewBuilder
+    var lifeTankCard: some View {
+        if let snap = store.life {
+            TodayLifeTankCard(
+                today: snap.today,
+                busy: store.lifeBusy,
+                onOpenHealth: { selectTab(.health) },
+                onFelt: { level in Task { await store.submitFeltCheckin(energy: level) } }
+            )
+        }
+    }
+}
+
+private struct TodayLifeTankCard: View {
+    let today: SupabaseClient.LifeToday
+    let busy: Bool
+    let onOpenHealth: () -> Void
+    let onFelt: (Int) -> Void
+
+    var body: some View {
+        let tone = v3LifeColor(today.lifeScore)
+        V3Card {
+            Button(action: onOpenHealth) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        V3IconWell(symbol: "bolt.heart.fill", color: tone)
+                        Text("Whole-life tank")
+                            .font(V3Font.text(15, .semibold))
+                            .tracking(-0.15)
+                            .foregroundStyle(V3.t1)
+                        Spacer(minLength: 8)
+                        Text("\(today.statusWord) · ±\(today.uncertaintyPts)")
+                            .font(V3Font.text(12, .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(tone)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(tone.opacity(0.14), in: Capsule())
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(V3.t3)
+                    }
+
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        V3BigNumber(value: "\(today.lifeScore)", unit: "/ 100", size: 34, color: tone)
+                        Spacer(minLength: 8)
+                        if let rec = today.recoveryOld, abs(rec - Double(today.lifeScore)) >= 12 {
+                            Text("Single-night \(Int(rec.rounded()))")
+                                .font(V3Font.text(12, .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(V3.t2)
+                        }
+                    }
+
+                    if !today.headline.isEmpty {
+                        Text(today.headline)
+                            .font(V3Font.text(13))
+                            .foregroundStyle(V3.t2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if today.deficitTotal >= 6 {
+                        V3LifeCauseBar(
+                            acutePct: today.acuteSharePct,
+                            weekPct: today.weekSharePct,
+                            chronicPct: today.chronicSharePct,
+                            height: 7
+                        )
+                        HStack(spacing: 12) {
+                            causeDot(V3.heart, "24h \(today.acuteSharePct)%")
+                            causeDot(V3.amber, "Week \(today.weekSharePct)%")
+                            causeDot(V3.sleep, "Drift \(today.chronicSharePct)%")
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Rectangle()
+                .fill(V3.line)
+                .frame(height: 1)
+                .padding(.vertical, 12)
+
+            V3LifeFeltPicker(selected: today.feltEnergy, busy: busy, onSelect: onFelt)
+        }
+    }
+
+    private func causeDot(_ color: Color, _ label: String) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label)
+                .font(V3Font.text(11, .semibold))
+                .monospacedDigit()
+                .foregroundStyle(V3.t2)
+                .lineLimit(1)
+        }
     }
 }

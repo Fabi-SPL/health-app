@@ -403,7 +403,7 @@ struct HealthV3View: View {
         .sheet(isPresented: $showSleepSheet) { sleepSheet }
         .confirmationDialog("What is it really?", isPresented: correctionBinding, titleVisibility: .visible, presenting: correction) { c in
             ForEach(healthPresets(c.detector)) { p in
-                Button(healthSentence(p.id)) { submit(c.detector, p) }
+                Button(p.id == "sober" ? "No alcohol" : healthSentence(p.id)) { submit(c.detector, p) }
             }
         }
         .lucidRendered(.health, .healthDetail)
@@ -454,6 +454,15 @@ struct HealthV3View: View {
 private extension HealthV3View {
     var sleepSegment: some View {
         VStack(spacing: 12) {
+            if let snap = board.life {
+                HealthLifeAttributionCard(
+                    snapshot: snap,
+                    busy: board.lifeBusy,
+                    lastCorrectedKind: board.lastCorrectedKind,
+                    onFelt: { lvl in Task { await board.submitFeltCheckin(energy: lvl) } },
+                    onCorrect: { kind in Task { await board.submitVerdictCorrection(kind: kind) } }
+                )
+            }
             sleepSummary
             if let er = board.energy {
                 let warn = ((er.sleptBeforeWakeH ?? 8) + 0.6 < (er.needH ?? 8))
@@ -847,26 +856,27 @@ private extension HealthV3View {
     }
 
     func drunkRow(_ d: ExperimentalFeaturesService.DrunkReading?) -> some View {
-        let label = (d?.label ?? "").replacingOccurrences(of: "_", with: " ")
+        let rawLabel = (d?.label ?? "").replacingOccurrences(of: "_", with: " ")
         let conf = d?.confidence ?? 0
         let status = d?.status ?? ""
-        let isCalm = label.lowercased() == "sober" || label.lowercased() == "baseline" || status == "none"
-        var name = healthSentence(label)
-        if label.isEmpty { name = store.biostateLoaded ? "No reading" : "Loading" }
+        let isCalm = rawLabel.lowercased() == "sober" || rawLabel.lowercased() == "baseline" || status == "none"
+        let safeLabel = rawLabel.lowercased() == "sober" ? "near baseline" : rawLabel
+        var name = healthSentence(safeLabel)
+        if rawLabel.isEmpty { name = store.biostateLoaded ? "No reading" : "Loading" }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 V3IconWell(symbol: status == "illness_confounded" ? "heart.text.square" : "waveform.path.ecg",
                            color: isCalm ? V3.green : V3.kcal, size: 32)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(name).font(V3Font.text(15, .semibold)).foregroundStyle(V3.t1)
-                    if !label.isEmpty {
+                    if !rawLabel.isEmpty {
                         HStack(spacing: 8) {
                             V3Bar(fraction: conf, color: isCalm ? V3.green : V3.amber)
                             Text(healthSure(conf)).font(V3Font.text(12)).foregroundStyle(V3.t2).fixedSize()
                         }
                     }
                 }
-                if label.isEmpty { Spacer(minLength: 8) } else { wrongChip("drunk") }
+                if rawLabel.isEmpty { Spacer(minLength: 8) } else { wrongChip("drunk") }
             }
             if let note = d?.note, !note.isEmpty, !isCalm {
                 Text(note)
@@ -875,6 +885,11 @@ private extension HealthV3View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 44)
             }
+            Text("Heart-rate wellness proxy only — never alcohol clearance or fit to drive.")
+                .font(V3Font.text(11))
+                .foregroundStyle(V3.t3)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 44)
         }
     }
 
@@ -1739,6 +1754,444 @@ private struct HealthPoincare: View {
             ctx.draw(tag2, at: CGPoint(x: cx + a * q + 8, y: cy - a * q + 4), anchor: .leading)
             let tag1 = Text("SD1 \(Int(sd1.rounded()))").font(V3Font.text(12, .semibold)).foregroundColor(V3.t1)
             ctx.draw(tag1, at: CGPoint(x: cx + b * q + 8, y: cy + b * q + 8), anchor: .leading)
+        }
+    }
+}
+
+// MARK: - Whole-Life Attribution & Multi-Year Trajectory (v259)
+
+private struct HealthLifeAttributionCard: View {
+    let snapshot: SupabaseClient.LifeReadSnapshot
+    let busy: Bool
+    let lastCorrectedKind: String?
+    let onFelt: (Int) -> Void
+    let onCorrect: (String) -> Void
+
+    @State private var rangeKey: String = "All"
+
+    private struct CauseRow: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let pts: Double
+        let sharePct: Int
+        let color: Color
+    }
+
+    private var today: SupabaseClient.LifeToday { snapshot.today }
+
+    private var rankedCauses: [CauseRow] {
+        let alcText: String = today.acuteAlcoholPts >= 4
+            ? "Alcohol/hangover proxy −\(Int(today.acuteAlcoholPts.rounded())) · sleep/clock −\(Int(today.acuteSleepClockPts.rounded()))"
+            : "Sleep & timing −\(Int(today.acuteSleepClockPts.rounded())) · strain −\(Int(today.acuteStrainPts.rounded()))"
+        let weekText = String(format: "%.1fh sleep debt · autonomic & workout load", today.debtFastH)
+        let driftText: String = {
+            if let rhr = today.rhr, let rRef = today.rhrHealthyRef,
+               let hrv = today.hrv, let hRef = today.hrvHealthyRef {
+                return "RHR \(rhr) vs \(Int(rRef.rounded())) norm · HRV \(Int(hrv.rounded())) vs \(Int(hRef.rounded())) ms"
+            }
+            return "28d rolling baseline vs healthy anchor"
+        }()
+        let rows: [CauseRow] = [
+            CauseRow(id: "acute", title: "Yesterday & last night", detail: alcText,
+                     pts: today.acute24hPts, sharePct: today.acuteSharePct, color: V3.heart),
+            CauseRow(id: "week", title: "Past 7–14d week", detail: weekText,
+                     pts: today.week7To14dPts, sharePct: today.weekSharePct, color: V3.amber),
+            CauseRow(id: "chronic", title: "28–90d baseline drift", detail: driftText,
+                     pts: today.chronicDriftPts, sharePct: today.chronicSharePct, color: V3.sleep)
+        ]
+        return rows.sorted { $0.pts > $1.pts }
+    }
+
+    private var filteredSeries: [SupabaseClient.LifeSeriesPoint] {
+        let all = snapshot.series
+        switch rangeKey {
+        case "7d": return Array(all.suffix(7))
+        case "28d": return Array(all.suffix(28))
+        case "90d": return Array(all.suffix(90))
+        default: return all
+        }
+    }
+
+    private func activeCorrection(_ kind: String) -> Bool {
+        if let last = lastCorrectedKind { return last == kind }
+        switch kind {
+        case "drank": return today.verdictTag == "acute_alcohol_hit"
+        case "exhausted": return today.verdictTag == "acute_sleep_or_strain_hit" || today.verdictTag == "cumulative_week_exhaustion"
+        default: return false
+        }
+    }
+
+    var body: some View {
+        let tone = v3LifeColor(today.lifeScore)
+        let maxPts = max(12.0, rankedCauses.map(\.pts).max() ?? 12.0)
+
+        V3Card {
+            V3CardHeader(
+                icon: "bolt.heart.fill",
+                iconColor: tone,
+                title: "Whole-life load",
+                trailing: snapshot.span.observedDays > 0 ? "\(snapshot.span.observedDays)d history" : nil
+            )
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                V3BigNumber(value: "\(today.lifeScore)", unit: "/ 100", size: 36, color: tone)
+                Spacer(minLength: 8)
+                HealthChip(text: "\(today.statusWord) · ±\(today.uncertaintyPts)", color: tone)
+            }
+
+            if !today.headline.isEmpty {
+                Text(today.headline)
+                    .font(V3Font.text(13))
+                    .foregroundStyle(V3.t2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+
+            VStack(spacing: 10) {
+                ForEach(rankedCauses) { row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Circle().fill(row.color).frame(width: 7, height: 7)
+                            Text(row.title)
+                                .font(V3Font.text(13, .semibold))
+                                .foregroundStyle(V3.t1)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            Text("−\(Int(row.pts.rounded())) pts · \(row.sharePct)%")
+                                .font(V3Font.text(12, .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(row.pts >= 5 ? row.color : V3.t2)
+                        }
+                        V3Bar(fraction: min(1.0, row.pts / maxPts), color: row.color, height: 6)
+                        Text(row.detail)
+                            .font(V3Font.text(11))
+                            .foregroundStyle(V3.t2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                    }
+                }
+            }
+            .padding(.top, 12)
+
+            Rectangle().fill(V3.line).frame(height: 1).padding(.vertical, 12)
+
+            HStack(spacing: 8) {
+                Text("Trajectory")
+                    .font(V3Font.text(13, .semibold))
+                    .foregroundStyle(V3.t1)
+                Spacer(minLength: 6)
+                HStack(spacing: 4) {
+                    ForEach(["7d", "28d", "90d", "All"], id: \.self) { key in
+                        let on = rangeKey == key
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { rangeKey = key }
+                        } label: {
+                            Text(key)
+                                .font(V3Font.text(11, .semibold))
+                                .foregroundStyle(on ? V3.t1 : V3.t2)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(on ? V3.segOn : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(V3.card2, in: Capsule())
+            }
+
+            HealthLifeTrajectoryChart(points: filteredSeries, accent: tone)
+                .frame(height: 94)
+                .padding(.top, 8)
+
+            HealthLifeDateAxis(points: filteredSeries, showEraLegend: rangeKey == "All")
+                .padding(.top, 5)
+
+            Rectangle().fill(V3.line).frame(height: 1).padding(.vertical, 12)
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("Closest past mornings")
+                        .font(V3Font.text(12, .semibold))
+                        .foregroundStyle(V3.t2)
+                    Spacer(minLength: 6)
+                    Text("association, n=\(snapshot.twins.count)")
+                        .font(V3Font.text(11))
+                        .monospacedDigit()
+                        .foregroundStyle(V3.t3)
+                }
+                if snapshot.twins.count >= 2 {
+                    HStack(spacing: 8) {
+                        ForEach(snapshot.twins.prefix(3)) { twin in
+                            HealthLifeTwinTile(twin: twin)
+                        }
+                    }
+                } else {
+                    V3EmptyLine(text: "Not enough matched mornings yet")
+                }
+            }
+
+            Rectangle().fill(V3.line).frame(height: 1).padding(.vertical, 12)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Fix today's cause")
+                    .font(V3Font.text(12, .semibold))
+                    .foregroundStyle(V3.t2)
+                HStack(spacing: 6) {
+                    correctionChip("I drank", kind: "drank", tone: V3.kcal)
+                    correctionChip("Sick", kind: "sick", tone: V3.red)
+                    correctionChip("Just exhausted", kind: "exhausted", tone: V3.amber)
+                    correctionChip("Wrong", kind: "wrong", tone: V3.t2)
+                }
+            }
+
+            V3LifeFeltPicker(selected: today.feltEnergy, busy: busy, onSelect: onFelt)
+                .padding(.top, 10)
+
+            Text("Wellness estimate from strap & history — never alcohol clearance or fit to drive.")
+                .font(V3Font.text(11))
+                .foregroundStyle(V3.t3)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 8)
+        }
+    }
+
+    private func correctionChip(_ label: String, kind: String, tone: Color) -> some View {
+        let on = activeCorrection(kind)
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onCorrect(kind)
+        } label: {
+            Text(label)
+                .font(V3Font.text(11, .semibold))
+                .foregroundStyle(on ? tone : V3.t1)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .background(on ? tone.opacity(0.16) : V3.card2, in: Capsule())
+                .overlay(Capsule().strokeBorder(on ? tone : Color.clear, lineWidth: 1.2))
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+}
+
+private struct HealthLifeTwinTile: View {
+    let twin: SupabaseClient.LifeTwinDay
+
+    private static let shortFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "d MMM yy"
+        return f
+    }()
+
+    private var dateText: String {
+        guard let d = BoardFormat.metricDate(twin.metricDate) else { return twin.metricDate }
+        return Self.shortFmt.string(from: d)
+    }
+
+    private var cleanTag: String {
+        let raw = twin.tag.lowercased()
+        if raw == "sober" { return "No alcohol" }
+        if raw == "drinking" { return "Alcohol" }
+        if raw == "sick" { return "Sick" }
+        return healthSentence(raw)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(dateText)
+                .font(V3Font.text(11, .semibold))
+                .monospacedDigit()
+                .foregroundStyle(V3.t1)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(cleanTag)
+                .font(V3Font.text(10, .semibold))
+                .foregroundStyle(V3.t2)
+                .lineLimit(1)
+            if let nr = twin.nextDayRecovery {
+                Text("Next \(nr)%")
+                    .font(V3Font.text(10, .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(V3.recovery(Double(nr)))
+            } else if let rhr = twin.rhr {
+                Text("RHR \(rhr)")
+                    .font(V3Font.text(10))
+                    .monospacedDigit()
+                    .foregroundStyle(V3.t2)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(V3.card2, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+}
+
+private struct HealthLifeTrajectoryChart: View {
+    let points: [SupabaseClient.LifeSeriesPoint]
+    let accent: Color
+
+    private struct Bucket {
+        let score: Double?
+        let lowConfidence: Bool
+    }
+
+    private var buckets: [Bucket] {
+        guard !points.isEmpty else { return [] }
+        let maxBuckets = 140
+        if points.count <= maxBuckets {
+            return points.map { p in
+                let sc: Double? = (p.dataStatus == "missing" || p.score == nil) ? nil : Double(p.score!)
+                return Bucket(score: sc, lowConfidence: p.confidence < 0.65)
+            }
+        }
+        let step = Double(points.count) / Double(maxBuckets)
+        var out: [Bucket] = []
+        out.reserveCapacity(maxBuckets)
+        for i in 0..<maxBuckets {
+            let a = Int((Double(i) * step).rounded(.down))
+            let b = min(points.count, max(a + 1, Int((Double(i + 1) * step).rounded(.down))))
+            let slice = points[a..<b]
+            let valid = slice.filter { $0.dataStatus != "missing" && $0.score != nil }
+            if valid.isEmpty {
+                out.append(Bucket(score: nil, lowConfidence: true))
+            } else {
+                let mean = valid.compactMap(\.score).map(Double.init).reduce(0, +) / Double(valid.count)
+                let minConf = valid.map(\.confidence).min() ?? 0.8
+                out.append(Bucket(score: mean, lowConfidence: minConf < 0.65))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let b = buckets
+            guard b.count >= 2 else { return }
+            let padX: CGFloat = 4
+            let padY: CGFloat = 6
+            let w = max(1, size.width - 2 * padX)
+            let h = max(1, size.height - 2 * padY)
+            func xAt(_ i: Int) -> CGFloat { padX + CGFloat(i) / CGFloat(max(1, b.count - 1)) * w }
+            func yAt(_ val: Double) -> CGFloat { padY + CGFloat(1.0 - min(100, max(0, val)) / 100.0) * h }
+
+            // Healthy band (67..100)
+            let y67 = yAt(67)
+            let bandRect = CGRect(x: padX, y: padY, width: w, height: max(0, y67 - padY))
+            ctx.fill(Path(roundedRect: bandRect, cornerRadius: 5), with: .color(V3.green.opacity(0.09)))
+
+            var rule67 = Path()
+            rule67.move(to: CGPoint(x: padX, y: y67))
+            rule67.addLine(to: CGPoint(x: padX + w, y: y67))
+            ctx.stroke(rule67, with: .color(V3.green.opacity(0.32)), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+
+            // Contiguous runs partitioned by missing gaps & confidence regime
+            var runPts: [CGPoint] = []
+            var runLow = false
+            var lastValidPoint: CGPoint? = nil
+
+            func flushRun() {
+                guard !runPts.isEmpty else { return }
+                if runPts.count == 1, let p = runPts.first {
+                    let dot = Path(ellipseIn: CGRect(x: p.x - 2, y: p.y - 2, width: 4, height: 4))
+                    ctx.fill(dot, with: .color(V3.energy))
+                } else {
+                    let path = v3SmoothPath(runPts)
+                    if runLow {
+                        ctx.stroke(path, with: .color(V3.energy.opacity(0.55)),
+                                   style: StrokeStyle(lineWidth: 1.7, lineCap: .round, dash: [3, 3]))
+                    } else {
+                        ctx.stroke(path, with: .color(V3.energy),
+                                   style: StrokeStyle(lineWidth: 2.1, lineCap: .round))
+                    }
+                }
+                runPts.removeAll(keepingCapacity: true)
+            }
+
+            for (idx, item) in b.enumerated() {
+                guard let sc = item.score else {
+                    flushRun()
+                    continue
+                }
+                let pt = CGPoint(x: xAt(idx), y: yAt(sc))
+                lastValidPoint = pt
+                if runPts.isEmpty {
+                    runLow = item.lowConfidence
+                    runPts.append(pt)
+                } else if item.lowConfidence == runLow {
+                    runPts.append(pt)
+                } else {
+                    runPts.append(pt)
+                    flushRun()
+                    runLow = item.lowConfidence
+                    runPts.append(pt)
+                }
+            }
+            flushRun()
+
+            if let z = lastValidPoint {
+                let outer = Path(ellipseIn: CGRect(x: z.x - 5, y: z.y - 5, width: 10, height: 10))
+                let inner = Path(ellipseIn: CGRect(x: z.x - 3.2, y: z.y - 3.2, width: 6.4, height: 6.4))
+                ctx.fill(outer, with: .color(V3.card))
+                ctx.fill(inner, with: .color(accent))
+            }
+        }
+    }
+}
+
+private struct HealthLifeDateAxis: View {
+    let points: [SupabaseClient.LifeSeriesPoint]
+    let showEraLegend: Bool
+
+    private static let shortFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "MMM yy"
+        return f
+    }()
+
+    private static let dayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "d MMM"
+        return f
+    }()
+
+    private func fmt(_ d: Date) -> String {
+        points.count > 120 ? Self.shortFmt.string(from: d) : Self.dayFmt.string(from: d)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let first = points.first, let last = points.last, points.count >= 2 {
+                let mid = points[points.count / 2]
+                HStack {
+                    Text(fmt(first.date))
+                    Spacer()
+                    Text(fmt(mid.date))
+                    Spacer()
+                    Text(last.day == points.last?.day ? "Today" : fmt(last.date))
+                }
+                .font(V3Font.text(11))
+                .monospacedDigit()
+                .foregroundStyle(V3.t3)
+            }
+            if showEraLegend {
+                Text("Green zone ≥67 · dashed = Apple Health / thin data · breaks = unrecorded gap")
+                    .font(V3Font.text(10))
+                    .foregroundStyle(V3.t3)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
     }
 }

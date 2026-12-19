@@ -4768,6 +4768,342 @@ extension SupabaseClient {
         let kg: Double
         var id: Date { date }
     }
+
+    // MARK: - Whole-Life Multi-Timescale Engine (v259)
+
+    struct LifeToday: Equatable {
+        let metricDate: String
+        let era: String
+        let dataStatus: String
+        let lifeScore: Int
+        let lifeScoreBio: Int
+        let statusWord: String
+        let confidence: Double
+        let uncertaintyPts: Int
+        let deficitTotal: Double
+        let acute24hPts: Double
+        let acuteAlcoholPts: Double
+        let acuteSleepClockPts: Double
+        let acuteStrainPts: Double
+        let week7To14dPts: Double
+        let weekSleepDebtPts: Double
+        let weekCircadianPts: Double
+        let weekAllostaticPts: Double
+        let chronicDriftPts: Double
+        let acuteSharePct: Int
+        let weekSharePct: Int
+        let chronicSharePct: Int
+        let debtFastH: Double
+        let debtSlowH: Double
+        let rhr: Int?
+        let rhrHealthyRef: Double?
+        let hrv: Double?
+        let hrvHealthyRef: Double?
+        let sleepH: Double?
+        let recoveryOld: Double?
+        let feltEnergy: Int?
+        let isAlcoholLikely: Bool
+        let verdictTag: String
+        let headline: String
+        let causeLine: String
+        let note: String
+    }
+
+    struct LifeSpan: Equatable {
+        let totalDays: Int
+        let observedDays: Int
+        let firstDate: String?
+        let lastDate: String?
+    }
+
+    struct LifeTwinDay: Identifiable, Equatable {
+        let metricDate: String
+        let tag: String
+        let dist: Double
+        let rhr: Int?
+        let hrv: Double?
+        let recovery: Int?
+        let nextDayRecovery: Int?
+        var id: String { metricDate }
+    }
+
+    struct LifeSeriesPoint: Identifiable, Equatable {
+        let day: String
+        let date: Date
+        let score: Int?
+        let bioScore: Int?
+        let recoveryOld: Double?
+        let acutePts: Double
+        let weekPts: Double
+        let chronicPts: Double
+        let rhr: Int?
+        let hrv: Double?
+        let sleepH: Double?
+        let era: String
+        let dataStatus: String
+        let confidence: Double
+        let feltEnergy: Int?
+        let tag: String?
+        var id: String { day }
+    }
+
+    struct LifeReadSnapshot: Equatable {
+        var today: LifeToday
+        let span: LifeSpan
+        let twins: [LifeTwinDay]
+        let series: [LifeSeriesPoint]
+    }
+
+    private static let lifeDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private func parseLifeToday(_ r: [String: Any]) -> LifeToday? {
+        guard let day = r["metric_date"] as? String,
+              let score = wInt(r, "life_score") else { return nil }
+        return LifeToday(
+            metricDate: day,
+            era: r["era"] as? String ?? "whoop_ble",
+            dataStatus: r["data_status"] as? String ?? "complete",
+            lifeScore: score,
+            lifeScoreBio: wInt(r, "life_score_bio") ?? score,
+            statusWord: r["status_word"] as? String ?? "Steady",
+            confidence: wNum(r, "confidence") ?? 0.8,
+            uncertaintyPts: wInt(r, "uncertainty_pts") ?? 6,
+            deficitTotal: wNum(r, "deficit_total") ?? 0,
+            acute24hPts: wNum(r, "acute_24h_pts") ?? 0,
+            acuteAlcoholPts: wNum(r, "acute_alcohol_pts") ?? 0,
+            acuteSleepClockPts: wNum(r, "acute_sleep_clock_pts") ?? 0,
+            acuteStrainPts: wNum(r, "acute_strain_pts") ?? 0,
+            week7To14dPts: wNum(r, "week_7_14d_pts") ?? 0,
+            weekSleepDebtPts: wNum(r, "week_sleep_debt_pts") ?? 0,
+            weekCircadianPts: wNum(r, "week_circadian_pts") ?? 0,
+            weekAllostaticPts: wNum(r, "week_allostatic_pts") ?? 0,
+            chronicDriftPts: wNum(r, "chronic_drift_pts") ?? 0,
+            acuteSharePct: wInt(r, "acute_share_pct") ?? 0,
+            weekSharePct: wInt(r, "week_share_pct") ?? 0,
+            chronicSharePct: wInt(r, "chronic_share_pct") ?? 0,
+            debtFastH: wNum(r, "debt_fast_h") ?? 0,
+            debtSlowH: wNum(r, "debt_slow_h") ?? 0,
+            rhr: wInt(r, "rhr"),
+            rhrHealthyRef: wNum(r, "rhr_healthy_ref"),
+            hrv: wNum(r, "hrv"),
+            hrvHealthyRef: wNum(r, "hrv_healthy_ref"),
+            sleepH: wNum(r, "sleep_h"),
+            recoveryOld: wNum(r, "recovery_old"),
+            feltEnergy: wInt(r, "felt_energy"),
+            isAlcoholLikely: (r["is_alcohol_likely"] as? Bool) ?? false,
+            verdictTag: r["verdict_tag"] as? String ?? "on_baseline",
+            headline: r["headline"] as? String ?? "",
+            causeLine: r["cause_line"] as? String ?? "",
+            note: r["note"] as? String ?? "Wellness estimate from strap and history, never a diagnosis or clearance to drive."
+        )
+    }
+
+    /// Reads the multi-year Whole-Life state via GET so read-only screenshot guards pass cleanly.
+    func fetchLifeRead(days: Int = 950) async -> LifeReadSnapshot? {
+        #if DEBUG
+        if LucidScreen.forceOffline && LucidScreen.current != .offline {
+            return Self.debugOfflineLifePreview()
+        }
+        #endif
+        do {
+            try await ensureAuth()
+            guard let token = accessToken else { return nil }
+            guard var comps = URLComponents(string: "\(baseURL)/rest/v1/rpc/life_read") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "p_user_id", value: userId),
+                URLQueryItem(name: "p_days", value: "\(days)")
+            ]
+            guard let url = comps.url else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 15
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code < 300 else {
+                log("life_read HTTP \(code)")
+                return nil
+            }
+            let obj: [String: Any]?
+            if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] { obj = arr.first }
+            else { obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] }
+            guard let root = obj,
+                  let todayObj = root["today"] as? [String: Any],
+                  let today = parseLifeToday(todayObj) else { return nil }
+
+            let spanObj = root["span"] as? [String: Any] ?? [:]
+            let span = LifeSpan(
+                totalDays: wInt(spanObj, "total_days") ?? 0,
+                observedDays: wInt(spanObj, "observed_days") ?? 0,
+                firstDate: spanObj["first_date"] as? String,
+                lastDate: spanObj["last_date"] as? String
+            )
+
+            let twinArr = root["twins"] as? [[String: Any]] ?? []
+            let twins: [LifeTwinDay] = twinArr.compactMap { t in
+                guard let md = t["metric_date"] as? String else { return nil }
+                return LifeTwinDay(
+                    metricDate: md,
+                    tag: t["tag"] as? String ?? "unlabeled",
+                    dist: wNum(t, "dist") ?? 0,
+                    rhr: wInt(t, "rhr"),
+                    hrv: wNum(t, "hrv"),
+                    recovery: wInt(t, "recovery"),
+                    nextDayRecovery: wInt(t, "next_day_recovery")
+                )
+            }
+
+            let rawSeries = root["series"] as? [[String: Any]] ?? []
+            let series: [LifeSeriesPoint] = rawSeries.compactMap { s in
+                guard let dStr = s["d"] as? String,
+                      let dt = Self.lifeDayFormatter.date(from: dStr) else { return nil }
+                return LifeSeriesPoint(
+                    day: dStr,
+                    date: dt,
+                    score: wInt(s, "sc"),
+                    bioScore: wInt(s, "bio"),
+                    recoveryOld: wNum(s, "rec"),
+                    acutePts: wNum(s, "ac") ?? 0,
+                    weekPts: wNum(s, "wk") ?? 0,
+                    chronicPts: wNum(s, "ch") ?? 0,
+                    rhr: wInt(s, "rhr"),
+                    hrv: wNum(s, "hrv"),
+                    sleepH: wNum(s, "slp"),
+                    era: s["era"] as? String ?? "whoop_ble",
+                    dataStatus: s["st"] as? String ?? "complete",
+                    confidence: wNum(s, "cf") ?? 0.8,
+                    feltEnergy: wInt(s, "fe"),
+                    tag: s["tag"] as? String
+                )
+            }
+
+            return LifeReadSnapshot(today: today, span: span, twins: twins, series: series)
+        } catch {
+            log("life_read error: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func logFeltCheckin(energy: Int, mood: Int? = nil, note: String? = nil) async -> LifeToday? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken else { return nil }
+            var body: [String: Any] = [
+                "p_energy": energy,
+                "p_source": "app",
+                "p_user_id": userId
+            ]
+            if let mood { body["p_mood"] = mood }
+            if let note { body["p_note"] = note }
+            let url = URL(string: "\(baseURL)/rest/v1/rpc/log_felt_checkin")!
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let todayObj = root["today"] as? [String: Any] else { return nil }
+            return parseLifeToday(todayObj)
+        } catch {
+            log("log_felt_checkin error: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func submitLifeVerdictCorrection(date: String? = nil, kind: String, note: String? = nil) async -> LifeToday? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken else { return nil }
+            var body: [String: Any] = [
+                "p_kind": kind,
+                "p_user_id": userId
+            ]
+            if let date { body["p_date"] = date }
+            if let note { body["p_note"] = note }
+            let url = URL(string: "\(baseURL)/rest/v1/rpc/submit_life_verdict_correction")!
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let todayObj = root["today"] as? [String: Any] else { return nil }
+            return parseLifeToday(todayObj)
+        } catch {
+            log("submit_life_verdict_correction error: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    #if DEBUG
+    /// Pure mathematical wave preview used ONLY on CI simulator layout runs (-LucidOffline). Zero personal data.
+    static func debugOfflineLifePreview() -> LifeReadSnapshot {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC") ?? .current
+        let anchor = cal.startOfDay(for: Date())
+        let total = 420
+        var pts: [LifeSeriesPoint] = []
+        pts.reserveCapacity(total)
+        for idx in 0..<total {
+            let back = (total - 1) - idx
+            let dt = cal.date(byAdding: .day, value: -back, to: anchor) ?? anchor
+            let dStr = lifeDayFormatter.string(from: dt)
+            let t = Double(idx)
+            let isGap = (idx == 180 || idx == 181)
+            let wave = 68.0 + 14.0 * sin(t * 0.085) + 9.0 * cos(t * 0.27) - (back < 7 ? Double(7 - back) * 4.2 : 0)
+            let sc = isGap ? nil : max(14, min(94, Int(wave.rounded())))
+            let era = idx < 150 ? "whoop_export" : (idx < 220 ? "apple_health" : "whoop_ble")
+            let conf = era == "apple_health" ? 0.55 : 0.90
+            let ac = max(2.0, (100.0 - Double(sc ?? 65)) * 0.48)
+            let wk = max(2.0, (100.0 - Double(sc ?? 65)) * 0.36)
+            let ch = max(1.0, (100.0 - Double(sc ?? 65)) * 0.16)
+            pts.append(LifeSeriesPoint(
+                day: dStr, date: dt, score: sc, bioScore: sc, recoveryOld: sc.map { min(95, Double($0) + 18) },
+                acutePts: ac, weekPts: wk, chronicPts: ch, rhr: 54, hrv: 46, sleepH: 7.3,
+                era: era, dataStatus: isGap ? "missing" : "complete", confidence: conf, feltEnergy: back == 0 ? 2 : nil, tag: nil
+            ))
+        }
+        let todayStr = pts.last?.day ?? lifeDayFormatter.string(from: anchor)
+        let firstStr = pts.first?.day ?? todayStr
+        let t1 = cal.date(byAdding: .day, value: -38, to: anchor).map { lifeDayFormatter.string(from: $0) } ?? todayStr
+        let t2 = cal.date(byAdding: .day, value: -94, to: anchor).map { lifeDayFormatter.string(from: $0) } ?? todayStr
+        let today = LifeToday(
+            metricDate: todayStr, era: "whoop_ble", dataStatus: "complete",
+            lifeScore: 34, lifeScoreBio: 36, statusWord: "Strained", confidence: 0.92, uncertaintyPts: 5,
+            deficitTotal: 64.0, acute24hPts: 31.0, acuteAlcoholPts: 0, acuteSleepClockPts: 21.0, acuteStrainPts: 10.0,
+            week7To14dPts: 24.0, weekSleepDebtPts: 13.0, weekCircadianPts: 4.0, weekAllostaticPts: 7.0,
+            chronicDriftPts: 9.0, acuteSharePct: 48, weekSharePct: 38, chronicSharePct: 14,
+            debtFastH: 2.8, debtSlowH: 1.9, rhr: 56, rhrHealthyRef: 51, hrv: 39, hrvHealthyRef: 50,
+            sleepH: 6.8, recoveryOld: 58, feltEnergy: 2, isAlcoholLikely: false,
+            verdictTag: "combined_acute_and_week_load",
+            headline: "48% last night + 38% weekly load (2.8h sleep debt carried)",
+            causeLine: "Last 24h −31 · Past week −24 · Long-term drift −9",
+            note: "Wellness estimate from strap and history, never a diagnosis or clearance to drive."
+        )
+        return LifeReadSnapshot(
+            today: today,
+            span: LifeSpan(totalDays: total, observedDays: total - 2, firstDate: firstStr, lastDate: todayStr),
+            twins: [
+                LifeTwinDay(metricDate: t1, tag: "short_sleep", dist: 0.42, rhr: 56, hrv: 40, recovery: 44, nextDayRecovery: 68),
+                LifeTwinDay(metricDate: t2, tag: "heavy_week", dist: 0.58, rhr: 55, hrv: 38, recovery: 41, nextDayRecovery: 64)
+            ],
+            series: pts
+        )
+    }
+    #endif
 }
 
 /// A background-task assertion that ends itself when iOS runs out of time. The old calls had no
