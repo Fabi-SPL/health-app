@@ -47,6 +47,7 @@ private struct TodayV3Screen: View {
     @State private var yesterdayStrain: Double?
     @State private var dayBattery: [StrainBatteryPoint] = []
     @State private var dayBatteryLive = false
+    @State private var sleepLights: SupabaseClient.SleepLightsStatus? = nil
     @State private var sheet: TodayV3SheetKind? = nil
     @State private var loadTask: Task<Void, Never>? = nil
 
@@ -96,7 +97,7 @@ private struct TodayV3Screen: View {
                 RecoveryV3Sheet().environmentObject(ble)
             }
         }
-        .lucidRendered(.today, .todayLight, .todayMorning, .todayEvening)
+        .lucidRendered(.today, .todayLight, .todayMorning, .todayEvening, .napArmed)
     }
 }
 
@@ -287,6 +288,8 @@ extension TodayV3Screen {
             backPlan = nil
         }
         if let c = try? await SupabaseClient.shared.cutStatus() { cut = c }
+        if let sl = await SupabaseClient.shared.fetchSleepLightsStatus() { sleepLights = sl }
+        await ble.refreshNapStatus()
         if let y = await fetchYesterdayStrain() { yesterdayStrain = y }
         let rhr: Double? = engine.baselineRHR > 30 ? engine.baselineRHR : nil
         let day = await StrainDayAPI.loadDay(day: Calendar.current.startOfDay(for: Date()),
@@ -373,8 +376,14 @@ extension TodayV3Screen {
         }
     }
 
+    var isNapActive: Bool {
+        if LucidScreen.current == .napArmed { return true }
+        return ble.activeNap?.active == true
+    }
+
     var dayContent: some View {
         VStack(spacing: 12) {
+            if isNapActive { smartNapCard }
             dayHero
             if page == 1 { threeTiles }
             energyCallout
@@ -382,6 +391,7 @@ extension TodayV3Screen {
             batteryCard
             vitalsGrid
             sleepCard
+            if !isNapActive { smartNapCard }
             foodLine
             caffeineCard
             tonightCard(showDrinking: false)
@@ -391,18 +401,21 @@ extension TodayV3Screen {
 
     var morningContent: some View {
         VStack(spacing: 12) {
+            if isNapActive { smartNapCard }
             morningHero
             morningCallout
             energyCallout
             lifeTankCard
             yesterdayCard
             nightCard
+            if !isNapActive { smartNapCard }
             tonightCard(showDrinking: false)
         }
     }
 
     var eveningContent: some View {
         VStack(spacing: 12) {
+            if isNapActive { smartNapCard }
             eveningHero
             eveningCallout
             descentCard
@@ -1208,8 +1221,48 @@ extension TodayV3Screen {
                     Spacer(minLength: 0)
                 }
                 if showDrinking { drinkRow }
+                sleepLightsRow
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var sleepLightsRow: some View {
+        let heldOn = sleepLights?.overrideActive == true
+        let line = sleepLights?.statusLine ?? "All Hue lights fade off automatically once asleep"
+        return VStack(spacing: 0) {
+            Rectangle().fill(V3.line).frame(height: 1).padding(.top, 14)
+            HStack(spacing: 12) {
+                V3IconWell(symbol: heldOn ? "lightbulb.fill" : "lightbulb.slash.fill",
+                           color: heldOn ? V3.amber : V3.sleep, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Lights out on sleep")
+                        .font(V3Font.text(14, .semibold))
+                        .foregroundStyle(V3.t1)
+                    Text(line)
+                        .font(V3Font.text(12))
+                        .foregroundStyle(V3.t2)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Task {
+                        if let s = await SupabaseClient.shared.setSleepLightsState(overrideTonight: !heldOn) {
+                            await MainActor.run { sleepLights = s }
+                        }
+                    }
+                } label: {
+                    Text(heldOn ? "Auto off" : "Keep on")
+                        .font(V3Font.text(12, .semibold))
+                        .foregroundStyle(heldOn ? V3.sleep : V3.t2)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(V3.card2, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 12)
         }
     }
 
@@ -2030,6 +2083,205 @@ private struct TodayLifeTankCard: View {
                 .monospacedDigit()
                 .foregroundStyle(V3.t2)
                 .lineLimit(1)
+        }
+    }
+}
+
+// MARK: - Smart Nap Card (v260 — onset-anchored anti-groggy nap + hard local backstop)
+
+extension TodayV3Screen {
+    var smartNapCard: some View {
+        TodaySmartNapCard(ble: ble)
+    }
+}
+
+private struct TodaySmartNapCard: View {
+    @ObservedObject var ble: BLEManager
+    @State private var modeKey: String = "power"
+    @State private var busy = false
+    @State private var phoneBatteryPct: Int? = nil
+
+    private var effectiveNap: SupabaseClient.NapStatus? {
+        #if DEBUG
+        if LucidScreen.current == .napArmed {
+            let cap = Date().addingTimeInterval(26 * 60 + 18)
+            return SupabaseClient.NapStatus(
+                active: true, sessionId: "mock-nap", status: "asleep", mode: "power",
+                targetAsleepMin: 18, hardCapMin: 38, hardCapAt: cap,
+                hardCapLabel: V3Format.hhmm(cap), remainingCapSec: 1578,
+                onsetLabel: V3Format.hhmm(Date().addingTimeInterval(-360)), asleepMin: 6.0,
+                lightsOffOnSleep: true, lightsOffSent: true, strapStreaming: true,
+                wakeReason: nil, note: "Asleep 6 / 18 min · wakes before deep sleep"
+            )
+        }
+        #endif
+        return ble.activeNap
+    }
+
+    var body: some View {
+        V3Card {
+            if let nap = effectiveNap, nap.active {
+                activeBody(nap)
+            } else {
+                idleBody
+            }
+        }
+        .onAppear { refreshBattery() }
+    }
+
+    private var idleBody: some View {
+        let isPower = modeKey == "power"
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                V3IconWell(symbol: "moon.zzz.fill", color: V3.sleep)
+                Text("Smart nap")
+                    .font(V3Font.text(15, .semibold))
+                    .tracking(-0.15)
+                    .foregroundStyle(V3.t1)
+                Spacer(minLength: 8)
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    modeKey = isPower ? "cycle90" : "power"
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(isPower ? "Before deep · ~18m" : "Full cycle · 90m")
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(V3Font.text(12, .semibold))
+                    .foregroundStyle(V3.t2)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(V3.card2, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text(isPower
+                 ? "Counts only once you fall asleep and wakes you right before N3 slow-wave sleep — no 2-hour groggy crash."
+                 : "Holds through one full 90-min cycle and wakes you on the first light-sleep surfacing.")
+                .font(V3Font.text(13))
+                .foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let pct = phoneBatteryPct, pct < 20 {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "battery.25percent")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(V3.amber)
+                    Text("iPhone at \(pct)% — plug in so the local wake backstop cannot die.")
+                        .font(V3Font.text(12, .semibold))
+                        .foregroundStyle(V3.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            V3Button(title: busy ? "Arming nap…" : (isPower ? "Start power nap" : "Start 90-min cycle nap"),
+                     symbol: "bed.double.fill", secondary: true) {
+                guard !busy else { return }
+                busy = true
+                refreshBattery()
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Task {
+                    _ = await ble.startSmartNap(mode: modeKey, lightsOff: true)
+                    await MainActor.run { busy = false }
+                }
+            }
+            .disabled(busy)
+        }
+    }
+
+    private func activeBody(_ nap: SupabaseClient.NapStatus) -> some View {
+        let capDate = nap.hardCapAt ?? Date().addingTimeInterval(Double(nap.hardCapMin) * 60)
+        let capLabel = nap.hardCapLabel ?? V3Format.hhmm(capDate)
+        let stateLabel: String = {
+            switch nap.status {
+            case "fired": return "Waking now"
+            case "asleep": return "N3 guard active"
+            default: return "Waiting for sleep"
+            }
+        }()
+        let stateColor: Color = nap.status == "fired" ? V3.amber : (nap.status == "asleep" ? V3.green : V3.sleep)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                V3IconWell(symbol: "bed.double.fill", color: stateColor)
+                Text(nap.mode == "cycle90" ? "90-min cycle nap" : "Power nap")
+                    .font(V3Font.text(15, .semibold))
+                    .foregroundStyle(V3.t1)
+                Spacer(minLength: 8)
+                V3Pill(dot: stateColor, text: stateLabel)
+            }
+
+            HStack(alignment: .lastTextBaseline, spacing: 10) {
+                if capDate > Date() {
+                    Text(timerInterval: Date()...capDate, countsDown: true)
+                        .font(V3Font.num(42))
+                        .tracking(-1.8)
+                        .foregroundStyle(V3.t1)
+                        .monospacedDigit()
+                } else {
+                    Text("0:00")
+                        .font(V3Font.num(42))
+                        .tracking(-1.8)
+                        .foregroundStyle(V3.amber)
+                }
+                Text("to hard cap")
+                    .font(V3Font.text(13, .semibold))
+                    .foregroundStyle(V3.t2)
+                Spacer(minLength: 0)
+            }
+
+            Text(nap.mode == "cycle90"
+                 ? "Wakes in light surfacing (75–98m asleep) · latest \(capLabel)"
+                 : "Wakes before deep sleep (~\(nap.targetAsleepMin)m asleep) · latest \(capLabel)")
+                .font(V3Font.text(13, .semibold))
+                .foregroundStyle(V3.t1)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 12) {
+                HStack(spacing: 5) {
+                    Circle().fill(nap.lightsOffSent ? V3.green : V3.sleep).frame(width: 6, height: 6)
+                    Text(nap.lightsOffSent ? "Hue lights turned off" : "Hue lights off on sleep")
+                        .font(V3Font.text(12))
+                        .foregroundStyle(V3.t2)
+                }
+                Spacer(minLength: 0)
+                if let onset = nap.onsetLabel {
+                    Text("Asleep since \(onset)")
+                        .font(V3Font.text(12, .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(V3.green)
+                }
+            }
+
+            if let pct = phoneBatteryPct, pct < 20 {
+                Text("iPhone at \(pct)% — keep plugged in during nap.")
+                    .font(V3Font.text(12, .semibold))
+                    .foregroundStyle(V3.amber)
+            }
+
+            V3Button(title: busy ? "Stopping…" : "Stop nap", symbol: "xmark") {
+                guard !busy else { return }
+                busy = true
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Task {
+                    await ble.stopSmartNap(reason: "stopped_in_app")
+                    await MainActor.run { busy = false }
+                }
+            }
+            .disabled(busy)
+        }
+    }
+
+    private func refreshBattery() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let lvl = UIDevice.current.batteryLevel
+        let unplugged = UIDevice.current.batteryState != .charging && UIDevice.current.batteryState != .full
+        if lvl >= 0 && unplugged {
+            phoneBatteryPct = Int((lvl * 100).rounded())
+        } else {
+            phoneBatteryPct = nil
         }
     }
 }

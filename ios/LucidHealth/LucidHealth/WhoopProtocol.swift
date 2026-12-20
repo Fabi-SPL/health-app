@@ -638,40 +638,63 @@ struct WhoopProtocol {
         let socPct: Double?           // state of charge
         let stateOfHealthPct: Int?
         let cycleCount: Int?
+        let currentMa: Double?
     }
     static func parseExtendedBattery(_ data: Data) -> ExtendedBattery {
-        // Read uint16 LE at an absolute data offset with bounds check.
         func u16(_ offset: Int) -> Int? {
             let start = data.startIndex + offset
             guard start + 1 < data.endIndex else { return nil }
             return Int(data[start]) | (Int(data[start + 1]) << 8)
         }
+        func s16(_ offset: Int) -> Int? {
+            guard let raw = u16(offset) else { return nil }
+            return Int(Int16(bitPattern: UInt16(raw)))
+        }
 
-        // Try common base offsets for the register block. Whoop typically prefixes the
-        // response with 2-4 bytes of packet metadata before the raw register read-out.
+        // Harvard firmware struct: CMD 98 starts at offset 3 (after 0a 01 01), Event 63 at offset 10 (after timestamp + 1c 00 01).
+        let candidateBases: [Int] = {
+            if data.count >= 29 && data[data.startIndex] == 0x0A && data[data.startIndex + 1] == 0x01 { return [3, 10] }
+            if data.count >= 36 && data[data.startIndex + 7] == 0x1C { return [10, 3] }
+            return [3, 10]
+        }()
+
+        for base in candidateBases {
+            guard let mv = u16(base + 4), mv >= 2800 && mv <= 4500,
+                  let remRaw = u16(base + 10),
+                  let fullRaw = u16(base + 12), fullRaw >= 500 && fullRaw <= 1500 else { continue }
+            let remMah = Double(remRaw) / 10.0
+            let fullMah = Double(fullRaw) / 10.0
+            let computedSoc = min(100.0, max(0.0, (remMah / fullMah) * 100.0))
+            let soh = min(100, max(1, Int((fullMah / 100.0 * 100.0).rounded())))
+            let curRaw = s16(base) ?? 0
+            let curMa = abs(curRaw) > 1500 ? Double(curRaw) / 100.0 : Double(curRaw) / 10.0
+            return ExtendedBattery(
+                voltageMv: mv,
+                socPct: (computedSoc * 10).rounded() / 10,
+                stateOfHealthPct: soh,
+                cycleCount: nil,
+                currentMa: (curMa * 10).rounded() / 10
+            )
+        }
+
         for base in [0, 2, 4] {
-            // VCell at base+0x09 (each reg = 2 bytes) — scaled 78.125 µV/LSB.
             guard let vRaw = u16(base + 0x09 * 2) else { continue }
             let mv = Int(Double(vRaw) * 78.125 / 1000.0)
-            guard mv > 2500 && mv < 5000 else { continue }   // sanity gate
-
+            guard mv > 2500 && mv < 5000 else { continue }
             let socRaw = u16(base + 0x06 * 2) ?? 0
             let socPct = Double(socRaw) / 256.0
-
             let ageRaw = u16(base + 0x07 * 2) ?? 0
             let soh = Int(Double(ageRaw) / 256.0)
-
             let cyclesRaw = u16(base + 0x17 * 2) ?? 0
-            let cycles = cyclesRaw
-
             return ExtendedBattery(
                 voltageMv: mv,
                 socPct: socPct > 0 && socPct <= 100 ? socPct : nil,
                 stateOfHealthPct: soh > 0 && soh <= 100 ? soh : nil,
-                cycleCount: cycles >= 0 && cycles < 10000 ? cycles : nil
+                cycleCount: cyclesRaw >= 0 && cyclesRaw < 10000 ? cyclesRaw : nil,
+                currentMa: nil
             )
         }
-        return ExtendedBattery(voltageMv: nil, socPct: nil, stateOfHealthPct: nil, cycleCount: nil)
+        return ExtendedBattery(voltageMv: nil, socPct: nil, stateOfHealthPct: nil, cycleCount: nil, currentMa: nil)
     }
 
     // MARK: - PPG / Raw Optical Decoder (type-43 packets)

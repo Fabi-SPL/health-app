@@ -4541,6 +4541,139 @@ extension SupabaseClient {
         _ = try? await rpcRows("workout_cancel", ["p_id": id])
     }
 
+    func workoutSaveModeMeta(id: String, mode: String?, setsCompleted: Int?) async {
+        guard mode != nil || setsCompleted != nil else { return }
+        do { try await ensureAuth() } catch { return }
+        guard let token = accessToken,
+              let url = URL(string: "\(baseURL)/rest/v1/workout_sessions?id=eq.\(id)&user_id=eq.\(userId)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        var body: [String: Any] = [:]
+        if let m = mode { body["workout_mode"] = m }
+        if let s = setsCompleted { body["sets_completed"] = s }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await session.data(for: req)
+    }
+
+    // MARK: - v260 Smart Nap & Sleep Lights-Off
+
+    struct NapStatus: Equatable {
+        let active: Bool
+        let sessionId: String?
+        let status: String
+        let mode: String
+        let targetAsleepMin: Int
+        let hardCapMin: Int
+        let hardCapAt: Date?
+        let hardCapLabel: String?
+        let remainingCapSec: Int
+        let onsetLabel: String?
+        let asleepMin: Double
+        let lightsOffOnSleep: Bool
+        let lightsOffSent: Bool
+        let strapStreaming: Bool
+        let wakeReason: String?
+        let note: String
+    }
+
+    struct SleepLightsStatus: Equatable {
+        let enabled: Bool
+        let overrideActive: Bool
+        let overrideUntilLabel: String?
+        let liveStream: Bool
+        let lastFiredLabel: String?
+        let statusLine: String
+    }
+
+    private func decodeNapStatus(_ p: [String: Any]) -> NapStatus {
+        NapStatus(
+            active: (p["active"] as? Bool) ?? false,
+            sessionId: p["session_id"] as? String,
+            status: (p["status"] as? String) ?? "idle",
+            mode: (p["mode"] as? String) ?? "power",
+            targetAsleepMin: wInt(p, "target_asleep_min") ?? 18,
+            hardCapMin: wInt(p, "hard_cap_min") ?? 38,
+            hardCapAt: wDate(p, "hard_cap_at"),
+            hardCapLabel: p["hard_cap_label"] as? String,
+            remainingCapSec: wInt(p, "remaining_cap_sec") ?? 0,
+            onsetLabel: p["onset_label"] as? String,
+            asleepMin: wNum(p, "asleep_min") ?? 0,
+            lightsOffOnSleep: (p["lights_off_on_sleep"] as? Bool) ?? true,
+            lightsOffSent: (p["lights_off_sent"] as? Bool) ?? false,
+            strapStreaming: (p["strap_streaming"] as? Bool) ?? false,
+            wakeReason: p["wake_reason"] as? String,
+            note: (p["note"] as? String) ?? ""
+        )
+    }
+
+    private func callJsonObjectRPC(_ fn: String, _ body: [String: Any]) async -> [String: Any]? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken,
+                  let url = URL(string: "\(baseURL)/rest/v1/rpc/\(fn)") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300 else { return nil }
+            if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] { return dict }
+            if let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] { return arr.first }
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    func napStart(mode: String = "power", lightsOff: Bool = true) async -> NapStatus? {
+        guard let obj = await callJsonObjectRPC("nap_start", [
+            "p_mode": mode, "p_lights_off": lightsOff, "p_user_id": userId
+        ]) else { return nil }
+        return decodeNapStatus(obj)
+    }
+
+    func napStop(reason: String = "stopped_by_you") async -> NapStatus? {
+        guard let obj = await callJsonObjectRPC("nap_stop", [
+            "p_reason": reason, "p_user_id": userId
+        ]) else { return nil }
+        return decodeNapStatus(obj)
+    }
+
+    func fetchNapStatus() async -> NapStatus? {
+        guard let obj = await callJsonObjectRPC("nap_status", ["p_user_id": userId]) else { return nil }
+        return decodeNapStatus(obj)
+    }
+
+    private func decodeSleepLights(_ p: [String: Any]) -> SleepLightsStatus {
+        SleepLightsStatus(
+            enabled: (p["enabled"] as? Bool) ?? true,
+            overrideActive: (p["override_active"] as? Bool) ?? false,
+            overrideUntilLabel: p["override_until_label"] as? String,
+            liveStream: (p["live_stream"] as? Bool) ?? false,
+            lastFiredLabel: p["last_fired_label"] as? String,
+            statusLine: (p["status_line"] as? String) ?? "All lights turn off once asleep"
+        )
+    }
+
+    func fetchSleepLightsStatus() async -> SleepLightsStatus? {
+        guard let obj = await callJsonObjectRPC("evaluate_sleep_lights_onset", ["p_user_id": userId]) else { return nil }
+        return decodeSleepLights(obj)
+    }
+
+    func setSleepLightsState(enabled: Bool? = nil, overrideTonight: Bool? = nil, manualOffNow: Bool? = nil) async -> SleepLightsStatus? {
+        var body: [String: Any] = ["p_user_id": userId]
+        if let e = enabled { body["p_enabled"] = e }
+        if let o = overrideTonight { body["p_override_tonight"] = o }
+        if let m = manualOffNow { body["p_manual_off_now"] = m }
+        guard let obj = await callJsonObjectRPC("set_sleep_lights_state", body) else { return nil }
+        return decodeSleepLights(obj)
+    }
+
     func workoutRecent(limit: Int = 30) async -> [WorkoutRecord] {
         do {
             let rows = try await rpcRows("workout_recent", ["p_user_id": userId, "p_limit": limit])

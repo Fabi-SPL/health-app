@@ -21,6 +21,9 @@ enum LucidScreen: String {
     case activityIndoor = "activity-indoor"
     case workoutStart = "workout-start"
     case liveRide = "live-ride"
+    case liveJog = "live-jog"
+    case liveGym = "live-gym"
+    case napArmed = "nap-armed"
 
     static let current: LucidScreen? = {
         #if DEBUG
@@ -36,7 +39,7 @@ enum LucidScreen: String {
         switch self {
         case .health, .healthDetail: return .health
         case .strain, .strainRiver, .blockDetail: return .strain
-        case .activities, .activityRoute, .activityRouteLow, .activityIndoor, .workoutStart, .liveRide: return .activities
+        case .activities, .activityRoute, .activityRouteLow, .activityIndoor, .workoutStart, .liveRide, .liveJog, .liveGym: return .activities
         case .insights: return .insights
         default: return .today
         }

@@ -30,6 +30,7 @@ struct WindDownV3View: View {
                         breathingBlock
                         titleBlock
                         WindDownSmartWake(bleManager: bleManager).padding(.top, 18)
+                        WindDownSleepLightsCard().padding(.top, 12)
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
@@ -404,6 +405,92 @@ private struct WindDownNightBar: View {
         HStack(spacing: 4) {
             Text(label).font(V3Font.text(11)).foregroundStyle(V3.t2)
             Text(value).font(V3Font.num(12, .semibold)).foregroundStyle(color)
+        }
+    }
+}
+
+// MARK: - Sleep lights-off status & override (v260)
+
+struct WindDownSleepLightsCard: View {
+    @State private var status: SupabaseClient.SleepLightsStatus? = nil
+    @State private var busy = false
+    @State private var phoneBatteryPct: Int? = nil
+
+    private var keepOnBinding: Binding<Bool> {
+        Binding<Bool>(
+            get: { status?.overrideActive == true },
+            set: { keepOn in
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                busy = true
+                Task {
+                    if let s = await SupabaseClient.shared.setSleepLightsState(overrideTonight: keepOn) {
+                        await MainActor.run { status = s }
+                    }
+                    await MainActor.run { busy = false }
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        V3Card {
+            VStack(alignment: .leading, spacing: 12) {
+                V3CardHeader(
+                    icon: "lightbulb.slash.fill",
+                    iconColor: status?.overrideActive == true ? V3.amber : V3.sleep,
+                    title: "Lights out when asleep",
+                    trailing: status?.overrideActive == true ? "Held on" : "Hue · Auto"
+                )
+                .padding(.bottom, -4)
+
+                Text(status?.statusLine ?? "All Hue lights fade off automatically once your heart rate confirms 12 min of sleep.")
+                    .font(V3Font.text(13))
+                    .foregroundStyle(V3.t2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let pct = phoneBatteryPct, pct < 20 {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "battery.25percent")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(V3.amber)
+                        Text("iPhone at \(pct)% — plug in so live sleep detection and wake alarms stay active all night.")
+                            .font(V3Font.text(12, .semibold))
+                            .foregroundStyle(V3.amber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack {
+                    Text("Keep lights on tonight")
+                        .font(V3Font.text(14, .semibold))
+                        .foregroundStyle(V3.t1)
+                    Spacer(minLength: 8)
+                    V3Toggle(isOn: keepOnBinding)
+                }
+                .disabled(busy)
+
+                V3Button(title: busy ? "Sending…" : "Turn lights off now", symbol: "moon.stars.fill", secondary: true) {
+                    guard !busy else { return }
+                    busy = true
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Task {
+                        if let s = await SupabaseClient.shared.setSleepLightsState(manualOffNow: true) {
+                            await MainActor.run { status = s }
+                        }
+                        await MainActor.run { busy = false }
+                    }
+                }
+                .disabled(busy)
+            }
+        }
+        .task {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            let lvl = UIDevice.current.batteryLevel
+            let unplugged = UIDevice.current.batteryState != .charging && UIDevice.current.batteryState != .full
+            if lvl >= 0 && unplugged {
+                phoneBatteryPct = Int((lvl * 100).rounded())
+            }
+            status = await SupabaseClient.shared.fetchSleepLightsStatus()
         }
     }
 }

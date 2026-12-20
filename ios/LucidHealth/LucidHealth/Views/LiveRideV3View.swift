@@ -18,7 +18,9 @@ struct LiveRideV3View: View {
     @Environment(\.scenePhase) private var scenePhase
 
     private var outdoor: Bool { tracker.isOutdoor(session.id) }
-    private var steady: Bool { session.typeKey.hasPrefix("cardio") || session.typeKey == "run" }
+    private var isRun: Bool { session.typeKey == "run" }
+    private var isGym: Bool { session.typeKey == "strength" }
+    private var steady: Bool { session.typeKey.hasPrefix("cardio") || session.typeKey == "rowing" }
     private var strapReconnecting: Bool {
         if ActivityMock.active { return ProcessInfo.processInfo.environment["STEADY_DEMO"] == "lost" }
         return bleManager.connectionState != .streaming && bleManager.connectionState != .connected
@@ -59,6 +61,9 @@ struct LiveRideV3View: View {
                     await MainActor.run { finishing = true }
                     LiveWorkout.end()
                     await tracker.stop(sessionId: session.id)
+                    let modeUsed: String? = isRun ? JogZoneCoach.shared.presetKey : (isGym ? GymRestCoach.shared.presetKey : (steady ? "steady" : nil))
+                    let setsDone: Int? = isGym ? GymRestCoach.shared.snap.sets : nil
+                    await SupabaseClient.shared.workoutSaveModeMeta(id: session.id, mode: modeUsed, setsCompleted: setsDone)
                     let s = await SupabaseClient.shared.workoutFinish(
                         id: session.id, distanceKm: km, load: load, rpe: rpe
                     )
@@ -122,7 +127,11 @@ struct LiveRideV3View: View {
             ScrollView {
                 VStack(spacing: 0) {
                     topRow
-                    if steady {
+                    if isRun {
+                        JogZonePanel(sessionId: session.id, startedAt: session.startedAt).padding(.top, 14)
+                    } else if isGym {
+                        GymRestPanel(sessionId: session.id).padding(.top, 14)
+                    } else if steady {
                         SteadyZonePanel(sessionId: session.id).padding(.top, 14)
                     }
                     clockBlock
@@ -901,5 +910,635 @@ private struct SteadyZonePanel: View {
         }
         .buttonStyle(.bordered)
         .tint(V3.t2)
+    }
+}
+
+// MARK: - Jogging & Gym pure judges
+
+enum JogPhase: Equatable { case warmup, steadyInBand, below, above, sprintSurge, sprintRecovery }
+
+struct JogIntervalJudge {
+    var low: Double = 118.0
+    var high: Double = 136.0
+    var intervalMode: Bool = false
+    private(set) var phase: JogPhase = .warmup
+    private(set) var smoothHR: Double? = nil
+    private(set) var intervals: Int = 0
+    private(set) var peakHR: Int = 0
+    private(set) var inBandSec: Double = 0
+    private var window: [(at: Date, hr: Double)] = []
+    private var baseline15s: [(at: Date, hr: Double)] = []
+    private var inSurge: Bool = false
+    private var surgePeak: Double = 0
+    private var surgeStart: Date? = nil
+    private var lastAt: Date? = nil
+
+    mutating func configure(low l: Double, high h: Double, intervals iv: Bool) {
+        low = l; high = h; intervalMode = iv
+    }
+
+    mutating func step(hr: Double, now: Date) {
+        guard hr > 30 else { return }
+        let dt = lastAt.map { min(max(0, now.timeIntervalSince($0)), 2.0) } ?? 0
+        lastAt = now
+        if Int(hr.rounded()) > peakHR { peakHR = Int(hr.rounded()) }
+
+        window.append((now, hr))
+        window.removeAll { now.timeIntervalSince($0.at) > 8.0 }
+        baseline15s.append((now, hr))
+        baseline15s.removeAll { now.timeIntervalSince($0.at) > 25.0 }
+
+        let avg = window.map(\.hr).reduce(0, +) / Double(window.count)
+        smoothHR = avg
+
+        let older = baseline15s.filter { now.timeIntervalSince($0.at) >= 12.0 }.map(\.hr)
+        let ref = older.isEmpty ? avg : (older.reduce(0, +) / Double(older.count))
+
+        if intervalMode {
+            if !inSurge {
+                if avg >= high || (avg - ref >= 10.0 && avg >= low + 6.0) {
+                    inSurge = true
+                    surgePeak = avg
+                    surgeStart = now
+                    intervals += 1
+                    phase = .sprintSurge
+                } else {
+                    phase = avg >= low ? .steadyInBand : .warmup
+                }
+            } else {
+                if avg > surgePeak { surgePeak = avg }
+                let held = surgeStart.map { now.timeIntervalSince($0) } ?? 0
+                if held >= 12.0 && (surgePeak - avg >= 8.0 || avg < high - 6.0) {
+                    inSurge = false
+                    phase = .sprintRecovery
+                } else {
+                    phase = .sprintSurge
+                }
+            }
+            if avg >= low && avg <= high { inBandSec += dt }
+            return
+        }
+
+        if avg >= low && avg <= high {
+            phase = .steadyInBand
+            inBandSec += dt
+        } else if avg < low - 2.0 {
+            phase = phase == .warmup ? .warmup : .below
+        } else if avg > high + 2.0 {
+            phase = .above
+        }
+    }
+}
+
+enum GymPhase: Equatable { case ready, inSet, recovering }
+
+struct GymRestJudge {
+    var recoveryFraction: Double = 0.65
+    var minRestSec: Double = 45.0
+    private(set) var phase: GymPhase = .ready
+    private(set) var floorHR: Double = 78.0
+    private(set) var setPeakHR: Double = 0
+    private(set) var currentHR: Int? = nil
+    private(set) var sets: Int = 0
+    private(set) var restSec: Int = 0
+    private(set) var recoveryPct: Int = 100
+    private var floorSamples: [Double] = []
+    private var setStartAt: Date? = nil
+    private var restStartAt: Date? = nil
+
+    mutating func configure(strengthMode: Bool) {
+        recoveryFraction = strengthMode ? 0.78 : 0.65
+        minRestSec = strengthMode ? 90.0 : 45.0
+    }
+
+    mutating func manualRack(now: Date) {
+        let cur = Double(currentHR ?? Int(floorHR + 24))
+        sets += 1
+        setPeakHR = max(cur, floorHR + 18)
+        restStartAt = now
+        restSec = 0
+        recoveryPct = 0
+        phase = .recovering
+    }
+
+    mutating func adjustSets(_ delta: Int) {
+        sets = max(0, sets + delta)
+    }
+
+    /// Returns true on the exact tick recovery finishes so the coach can play a subtle ready chime once.
+    mutating func step(hr: Double, now: Date) -> Bool {
+        guard hr > 30 else { return false }
+        currentHR = Int(hr.rounded())
+
+        if phase == .ready {
+            if hr < floorHR + 12 {
+                floorSamples.append(hr)
+                if floorSamples.count > 45 { floorSamples.removeFirst() }
+                let sorted = floorSamples.sorted()
+                floorHR = sorted[sorted.count / 2]
+            }
+            if hr >= max(floorHR + 18.0, 108.0) {
+                phase = .inSet
+                setPeakHR = hr
+                setStartAt = now
+            }
+            return false
+        }
+
+        if phase == .inSet {
+            if hr > setPeakHR { setPeakHR = hr }
+            let dur = setStartAt.map { now.timeIntervalSince($0) } ?? 0
+            // Post-rack hyperemia: wrist pulse often peaks 10-20s after setting the bar down, then drops.
+            if dur >= 10.0 && (setPeakHR - hr >= 6.0 || (dur >= 75.0 && hr < setPeakHR - 3.0)) {
+                sets += 1
+                phase = .recovering
+                restStartAt = now
+                restSec = 0
+                recoveryPct = 0
+            }
+            return false
+        }
+
+        // Recovering between sets
+        if hr > setPeakHR { setPeakHR = hr }
+        let elapsed = restStartAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        restSec = Int(elapsed.rounded())
+        let span = max(setPeakHR - floorHR, 12.0)
+        let dropped = max(0.0, setPeakHR - hr)
+        let frac = min(1.0, dropped / (span * recoveryFraction))
+        recoveryPct = Int((frac * 100.0).rounded())
+
+        if elapsed >= minRestSec && (dropped >= span * recoveryFraction || hr <= floorHR + 10.0) {
+            phase = .ready
+            recoveryPct = 100
+            return true
+        }
+        // Next set started before full rest target completed
+        if elapsed >= 20.0 && hr >= setPeakHR + 5.0 && hr >= floorHR + 22.0 {
+            phase = .inSet
+            setPeakHR = hr
+            setStartAt = now
+        }
+        return false
+    }
+}
+
+final class JogZoneCoach: ObservableObject {
+    static let shared = JogZoneCoach()
+
+    struct Preset {
+        let key: String
+        let label: String
+        let low: Int
+        let high: Int
+        let intervals: Bool
+    }
+
+    static let presets: [Preset] = [
+        Preset(key: "jog_easy", label: "Easy Z2", low: 118, high: 136, intervals: false),
+        Preset(key: "jog_tempo", label: "Tempo Z3", low: 137, high: 154, intervals: false),
+        Preset(key: "jog_intervals", label: "Intervals", low: 122, high: 148, intervals: true),
+    ]
+
+    struct Snapshot: Equatable {
+        var hr: Int? = nil
+        var phase: JogPhase = .warmup
+        var intervals: Int = 0
+        var peakHR: Int = 0
+        var inBandSec: Int = 0
+        var lastSampleAt: Date? = nil
+    }
+
+    @Published private(set) var snap = Snapshot()
+    @Published private(set) var presetIndex: Int = 0
+    @Published private(set) var low: Int = 118
+    @Published private(set) var high: Int = 136
+
+    var presetKey: String { Self.presets[presetIndex].key }
+    var presetLabel: String { Self.presets[presetIndex].label }
+    var isIntervals: Bool { Self.presets[presetIndex].intervals }
+
+    private let q = DispatchQueue(label: "lucid.jog")
+    private var active = false
+    private var sessionId: String? = nil
+    private var judge = JogIntervalJudge()
+
+    private init() {}
+
+    func start(sessionId id: String) {
+        q.async {
+            if self.sessionId != id {
+                self.sessionId = id
+                let p = Self.presets[self.presetIndex]
+                var fresh = JogIntervalJudge()
+                fresh.configure(low: Double(p.low), high: Double(p.high), intervals: p.intervals)
+                self.judge = fresh
+                self.publish(Snapshot())
+            }
+            self.active = true
+        }
+    }
+
+    func stop() { q.async { self.active = false } }
+
+    func cyclePreset() {
+        presetIndex = (presetIndex + 1) % Self.presets.count
+        let p = Self.presets[presetIndex]
+        low = p.low; high = p.high
+        q.async { self.judge.configure(low: Double(p.low), high: Double(p.high), intervals: p.intervals) }
+    }
+
+    func shift(_ delta: Int) {
+        let w = high - low
+        low = min(max(95, low + delta), 170)
+        high = low + w
+        let l = low, h = high, iv = isIntervals
+        q.async { self.judge.configure(low: Double(l), high: Double(h), intervals: iv) }
+    }
+
+    func feed(_ hr: Int) {
+        q.async {
+            guard self.active, hr > 30 else { return }
+            let now = Date()
+            self.judge.step(hr: Double(hr), now: now)
+            let j = self.judge
+            self.publish(Snapshot(hr: j.smoothHR.map { Int($0.rounded()) }, phase: j.phase,
+                                  intervals: j.intervals, peakHR: j.peakHR, inBandSec: Int(j.inBandSec),
+                                  lastSampleAt: now))
+        }
+    }
+
+    #if DEBUG
+    func demo() {
+        q.async {
+            self.active = false
+            self.publish(Snapshot(hr: 134, phase: .steadyInBand, intervals: 3, peakHR: 161, inBandSec: 890, lastSampleAt: .distantFuture))
+        }
+    }
+    #endif
+
+    private func publish(_ s: Snapshot) {
+        DispatchQueue.main.async {
+            if UIApplication.shared.applicationState == .active { self.snap = s }
+        }
+    }
+}
+
+private struct JogZonePanel: View {
+    let sessionId: String
+    let startedAt: Date
+    @ObservedObject private var coach = JogZoneCoach.shared
+    @ObservedObject private var tracker = WorkoutTracker.shared
+
+    private var livePaceText: String {
+        #if DEBUG
+        if LucidScreen.current == .liveJog { return "5:24 /km" }
+        #endif
+        let sec = Date().timeIntervalSince(startedAt)
+        guard tracker.liveKm >= 0.15, sec >= 45 else { return "-- /km" }
+        let minPerKm = (sec / 60.0) / tracker.liveKm
+        guard minPerKm >= 2.5 && minPerKm <= 20.0 else { return "-- /km" }
+        return ActivityFormat.pace(minPerKm) + " /km"
+    }
+
+    private var liveKmText: String {
+        #if DEBUG
+        if LucidScreen.current == .liveJog { return "3.45 km" }
+        #endif
+        return tracker.pointCount >= 2 ? String(format: "%.2f km", tracker.liveKm) : "GPS warming"
+    }
+
+    var body: some View {
+        let s = coach.snap
+        let color = phaseColor(s.phase)
+        V3Card {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center) {
+                    Text("Run coach").font(V3Font.text(15, .semibold)).foregroundStyle(V3.t2)
+                    Spacer(minLength: 8)
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        coach.cyclePreset()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("\(coach.presetLabel) · \(coach.low)–\(coach.high)")
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(V3Font.text(12, .semibold))
+                        .foregroundStyle(V3.t1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(V3.card2, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(alignment: .lastTextBaseline, spacing: 10) {
+                    Text(s.hr.map { "\($0)" } ?? "--")
+                        .font(V3Font.num(64))
+                        .tracking(-2)
+                        .foregroundStyle(color)
+                    Text(phaseLabel(s.phase))
+                        .font(V3Font.text(19, .semibold))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 10) {
+                    jogStat("Pace", livePaceText)
+                    jogStat("Distance", liveKmText)
+                    jogStat(coach.isIntervals ? "Surges" : "In zone",
+                            coach.isIntervals ? "\(s.intervals)" : String(format: "%d:%02d", s.inBandSec / 60, s.inBandSec % 60))
+                }
+
+                HStack(spacing: 10) {
+                    Button { coach.shift(-5) } label: { Image(systemName: "minus").frame(width: 38, height: 32) }
+                    Button { coach.shift(5) } label: { Image(systemName: "plus").frame(width: 38, height: 32) }
+                    Spacer(minLength: 6)
+                    Text("Wrist pulse lags sprints ~20s · post-stop peak is real")
+                        .font(V3Font.text(11, .medium))
+                        .foregroundStyle(V3.t3)
+                        .lineLimit(2)
+                }
+                .buttonStyle(.bordered)
+                .tint(V3.t2)
+            }
+        }
+        .onAppear {
+            coach.start(sessionId: sessionId)
+            #if DEBUG
+            if LucidScreen.current == .liveJog { coach.demo() }
+            #endif
+        }
+        .onDisappear { coach.stop() }
+        .lucidRendered(.liveJog)
+    }
+
+    private func phaseColor(_ p: JogPhase) -> Color {
+        switch p {
+        case .steadyInBand: return V3.green
+        case .sprintSurge: return V3.strain
+        case .sprintRecovery: return V3.energy
+        case .below: return V3.sleep
+        case .above: return V3.amber
+        case .warmup: return V3.t2
+        }
+    }
+
+    private func phaseLabel(_ p: JogPhase) -> String {
+        switch p {
+        case .steadyInBand: return "Locked in zone"
+        case .sprintSurge: return "Sprint surge"
+        case .sprintRecovery: return "Recovering"
+        case .below: return "Pick pace up"
+        case .above: return "Settle pace"
+        case .warmup: return "Warm up into zone"
+        }
+    }
+
+    private func jogStat(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(V3Font.text(12, .semibold)).foregroundStyle(V3.t2)
+            Text(value).font(V3Font.num(18, .semibold)).foregroundStyle(V3.t1).lineLimit(1).minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+final class GymRestCoach: ObservableObject {
+    static let shared = GymRestCoach()
+
+    struct Snapshot: Equatable {
+        var hr: Int? = nil
+        var phase: GymPhase = .ready
+        var sets: Int = 0
+        var restSec: Int = 0
+        var recoveryPct: Int = 100
+        var setPeakHR: Int = 0
+        var floorHR: Int = 78
+    }
+
+    @Published private(set) var snap = Snapshot()
+    @Published private(set) var strengthMode: Bool = false
+
+    var presetKey: String { strengthMode ? "gym_strength" : "gym_hypertrophy" }
+    var presetLabel: String { strengthMode ? "Heavy · ~2m rest" : "Hypertrophy · ~75s" }
+
+    private let q = DispatchQueue(label: "lucid.gym")
+    private var active = false
+    private var sessionId: String? = nil
+    private var judge = GymRestJudge()
+    private var tone: AVAudioPlayer? = nil
+
+    private init() {}
+
+    func start(sessionId id: String) {
+        q.async {
+            if self.sessionId != id {
+                self.sessionId = id
+                var fresh = GymRestJudge()
+                fresh.configure(strengthMode: self.strengthMode)
+                self.judge = fresh
+                self.publish(Snapshot())
+            }
+            self.active = true
+        }
+    }
+
+    func stop() { q.async { self.active = false } }
+
+    func toggleMode() {
+        strengthMode.toggle()
+        let s = strengthMode
+        q.async { self.judge.configure(strengthMode: s) }
+    }
+
+    func rackSet() {
+        q.async {
+            self.judge.manualRack(now: Date())
+            self.publishFromJudge()
+        }
+    }
+
+    func adjustSets(_ delta: Int) {
+        q.async {
+            self.judge.adjustSets(delta)
+            self.publishFromJudge()
+        }
+    }
+
+    func feed(_ hr: Int) {
+        q.async {
+            guard self.active, hr > 30 else { return }
+            let readyNow = self.judge.step(hr: Double(hr), now: Date())
+            if readyNow { self.playReadyChime() }
+            self.publishFromJudge()
+        }
+    }
+
+    #if DEBUG
+    func demo() {
+        q.async {
+            self.active = false
+            self.publish(Snapshot(hr: 102, phase: .recovering, sets: 4, restSec: 52, recoveryPct: 74, setPeakHR: 138, floorHR: 82))
+        }
+    }
+    #endif
+
+    private func publishFromJudge() {
+        let j = judge
+        publish(Snapshot(hr: j.currentHR, phase: j.phase, sets: j.sets, restSec: j.restSec,
+                         recoveryPct: j.recoveryPct, setPeakHR: Int(j.setPeakHR.rounded()),
+                         floorHR: Int(j.floorHR.rounded())))
+    }
+
+    private func playReadyChime() {
+        let rate = 44100.0, note = 0.14
+        let notes = [587.33, 880.0]
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate * note) * 2),
+              let out = buf.floatChannelData?[0] else { return }
+        let per = Int(rate * note)
+        buf.frameLength = AVAudioFrameCount(per * 2)
+        for (k, hz) in notes.enumerated() {
+            for i in 0..<per {
+                let wave = sin(2 * Double.pi * hz * Double(i) / rate)
+                let fade = sin(Double.pi * Double(i) / Double(per))
+                out[k * per + i] = Float(wave * fade * 0.45)
+            }
+        }
+        do {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("gym-ready.caf")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try AVAudioFile(forWriting: url, settings: format.settings).write(from: buf)
+            }
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playback || !session.categoryOptions.contains(.mixWithOthers) {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            tone = try AVAudioPlayer(contentsOf: url)
+            tone?.play()
+        } catch {}
+    }
+
+    private func publish(_ s: Snapshot) {
+        DispatchQueue.main.async {
+            if UIApplication.shared.applicationState == .active { self.snap = s }
+        }
+    }
+}
+
+private struct GymRestPanel: View {
+    let sessionId: String
+    @ObservedObject private var coach = GymRestCoach.shared
+
+    var body: some View {
+        let s = coach.snap
+        let color: Color = {
+            switch s.phase {
+            case .ready: return V3.green
+            case .inSet: return V3.strain
+            case .recovering: return V3.amber
+            }
+        }()
+        let verdict: String = {
+            switch s.phase {
+            case .ready: return "Ready for next set"
+            case .inSet: return "Set active"
+            case .recovering: return "Recovering · \(s.recoveryPct)%"
+            }
+        }()
+
+        return V3Card {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center) {
+                    Text("Gym recovery").font(V3Font.text(15, .semibold)).foregroundStyle(V3.t2)
+                    Spacer(minLength: 8)
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        coach.toggleMode()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(coach.presetLabel)
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(V3Font.text(12, .semibold))
+                        .foregroundStyle(V3.t1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(V3.card2, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(alignment: .lastTextBaseline, spacing: 10) {
+                    Text(s.phase == .recovering ? String(format: "%d:%02d", s.restSec / 60, s.restSec % 60) : (s.hr.map { "\($0)" } ?? "--"))
+                        .font(V3Font.num(58))
+                        .tracking(-2)
+                        .foregroundStyle(color)
+                    Text(verdict)
+                        .font(V3Font.text(19, .semibold))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(V3.track).frame(height: 10)
+                        Capsule()
+                            .fill(color)
+                            .frame(width: max(10, geo.size.width * CGFloat(Double(min(max(s.recoveryPct, 5), 100)) / 100.0)), height: 10)
+                            .animation(.easeOut(duration: 0.4), value: s.recoveryPct)
+                    }
+                }
+                .frame(height: 10)
+
+                HStack(spacing: 10) {
+                    gymStat("Sets", "\(s.sets)")
+                    gymStat("Peak → Now", s.setPeakHR > 0 ? "\(s.setPeakHR) → \(s.hr ?? s.floorHR)" : "--")
+                    gymStat("Floor HR", "\(s.floorHR) bpm")
+                }
+
+                HStack(spacing: 8) {
+                    V3Button(title: s.phase == .recovering ? "Log another set" : "Rack · Start rest",
+                             symbol: "timer", secondary: true) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        coach.rackSet()
+                    }
+                    Button { coach.adjustSets(-1) } label: {
+                        Image(systemName: "minus").frame(width: 34, height: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(V3.t2)
+                }
+
+                Text("Auto-detects sets from post-rack pulse peak (grip compresses wrist pulse mid-set).")
+                    .font(V3Font.text(11, .medium))
+                    .foregroundStyle(V3.t3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear {
+            coach.start(sessionId: sessionId)
+            #if DEBUG
+            if LucidScreen.current == .liveGym { coach.demo() }
+            #endif
+        }
+        .onDisappear { coach.stop() }
+        .lucidRendered(.liveGym)
+    }
+
+    private func gymStat(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(V3Font.text(12, .semibold)).foregroundStyle(V3.t2)
+            Text(value).font(V3Font.num(17, .semibold)).foregroundStyle(V3.t1).lineLimit(1).minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

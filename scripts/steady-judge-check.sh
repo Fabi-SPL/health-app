@@ -21,7 +21,9 @@ OUT=$(mktemp -d)
   echo "import Foundation"
   echo "import Darwin"
   tr -d '\r' < "$SRC" | awk '/^enum SteadySide/{p=1} /^final class SteadyZoneCoach/{p=0} p'
+  tr -d '\r' < "$SRC" | awk '/^enum JogPhase/{p=1} /^final class JogZoneCoach/{p=0} p'
   tr -d '\r' < "$BOARD" | awk '/^struct StageSegment: Identifiable/{p=1} /^\/\/ MARK: - Shared data for the board screens/{p=0} p'
+  tr -d '\r' < "ios/LucidHealth/LucidHealth/WhoopProtocol.swift"
 } > "$OUT/judge.swift"
 
 cat > "$OUT/main.swift" <<'SWIFT'
@@ -212,6 +214,47 @@ Task {
     sem.signal()
 }
 sem.wait()
+
+// 5. JogIntervalJudge (Easy Z2 + Sprint surge & recovery)
+var jog = JogIntervalJudge()
+jog.configure(low: 120, high: 145, intervals: true)
+for i in 0..<20 { jog.step(hr: 126, now: t0.addingTimeInterval(Double(i))) }
+for i in 20..<38 { jog.step(hr: 156, now: t0.addingTimeInterval(Double(i))) }
+check("jog interval detector catches sprint surge", jog.intervals == 1 && jog.phase == .sprintSurge && jog.peakHR == 156)
+for i in 38..<55 { jog.step(hr: 130, now: t0.addingTimeInterval(Double(i))) }
+check("jog interval detector enters recovery after sprint", jog.phase == .sprintRecovery)
+
+// 6. GymRestJudge (auto set + post-rack peak -> recovering -> ready)
+var gym = GymRestJudge()
+gym.configure(strengthMode: false)
+for i in 0..<15 { _ = gym.step(hr: 80, now: t0.addingTimeInterval(Double(i))) }
+for i in 15..<35 { _ = gym.step(hr: 118, now: t0.addingTimeInterval(Double(i))) }
+for i in 35..<42 { _ = gym.step(hr: 138, now: t0.addingTimeInterval(Double(i))) } // post-rack hyperemia peak
+check("gym judge detects active lifting set + post-rack peak", gym.phase == .inSet && Int(gym.setPeakHR) == 138)
+for i in 42..<46 { _ = gym.step(hr: 126, now: t0.addingTimeInterval(Double(i))) }
+check("gym judge transitions to recovering and increments set count", gym.phase == .recovering && gym.sets == 1)
+var readyChimed = false
+for i in 46..<100 {
+    if gym.step(hr: 88, now: t0.addingTimeInterval(Double(i))) { readyChimed = true }
+}
+check("gym judge fires ready chime once HR recovers >= 65% after min rest", readyChimed && gym.phase == .ready && gym.recoveryPct == 100)
+
+// 7. WhoopProtocol.parseExtendedBattery (real CMD 98 & Event 63 Harvard frames)
+func hexData(_ s: String) -> Data {
+    var d = Data(); var idx = s.startIndex
+    while idx < s.endIndex {
+        let next = s.index(idx, offsetBy: 2)
+        if let b = UInt8(s[idx..<next], radix: 16) { d.append(b) }
+        idx = next
+    }
+    return d
+}
+let cmd98 = WhoopProtocol.parseExtendedBattery(hexData("0a0101e8ff8affa60efd001000cc01e10328170000340100001a000000"))
+check("CMD 98 extended battery parses 3750 mV, ~46.3% SOC, 99% SoH",
+      cmd98.voltageMv == 3750 && abs((cmd98.socPct ?? 0) - 46.3) < 0.5 && cmd98.stateOfHealthPct == 99)
+let evt63Charge = WhoopProtocol.parseExtendedBattery(hexData("00e958216bf8671c0001b64b1f417e0f01010900fc00f903300c000004020000421f000000"))
+check("Event 63 charging extended battery parses 3966 mV and positive charging current",
+      evt63Charge.voltageMv == 3966 && (evt63Charge.currentMa ?? 0) > 150.0)
 
 exit(bad == 0 ? 0 : 1)
 SWIFT

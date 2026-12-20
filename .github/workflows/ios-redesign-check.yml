@@ -161,10 +161,15 @@ jobs:
             shoot 17-activity-indoor activity-indoor 20
             shoot 18-workout-start workout-start 15
             shoot 19-live-ride live-ride 20
+          shoot 19e-live-jog live-jog 20
+          shoot 19f-live-gym live-gym 20
             SIMCTL_CHILD_STEADY_DEMO=stuck shoot 19b-live-ride-stuck live-ride 15
             SIMCTL_CHILD_STEADY_DEMO=lost shoot 19c-live-ride-lost live-ride 15
             SIMCTL_CHILD_STEADY_DEMO=reach shoot 19d-live-ride-reach live-ride 15
+            shoot 19e-live-jog live-jog 18
+            shoot 19f-live-gym live-gym 18
             shoot 01-today today 15 soft
+            shoot 01d-nap-armed nap-armed 15 soft
             shoot 02-health health 15 soft
             shoot 03-strain strain 15 soft
             shoot 04-insights insights 15 soft
@@ -175,8 +180,13 @@ jobs:
             shoot 17l-activity-indoor-light activity-indoor 20
             shoot 18l-workout-start-light workout-start 15
             shoot 19l-live-ride-light live-ride 20
+          shoot 19el-live-jog-light live-jog 20
+          shoot 19fl-live-gym-light live-gym 20
             SIMCTL_CHILD_STEADY_DEMO=reach shoot 19dl-live-ride-reach-light live-ride 15
+            shoot 19el-live-jog-light live-jog 18
+            shoot 19fl-live-gym-light live-gym 18
             shoot 08-today-light today 15 soft
+            shoot 08g-nap-armed-light nap-armed 15 soft
             shoot 08c-health-light health 15 soft
             shoot 08d-strain-light strain 15 soft
             shoot 08f-insights-light insights 15 soft
@@ -185,6 +195,7 @@ jobs:
           shoot 01-today today 25
           shoot 01b-today-morning today-morning 25
           shoot 01c-today-evening today-evening 25
+          shoot 01d-nap-armed nap-armed 20
           shoot 02-health health 30
           shoot 02b-health-scrolled health-detail 30
           shoot 03-strain strain 30
@@ -203,9 +214,12 @@ jobs:
           shoot 17-activity-indoor activity-indoor 20
           shoot 18-workout-start workout-start 15
           shoot 19-live-ride live-ride 20
+          shoot 19e-live-jog live-jog 20
+          shoot 19f-live-gym live-gym 20
           xcrun simctl ui "$UDID" appearance light
           shoot 08-today-light today-light 25
           shoot 08b-today-morning-light today-morning 25
+          shoot 08g-nap-armed-light nap-armed 20
           shoot 08c-health-light health 30
           shoot 08d-strain-light strain 30
           shoot 08e-strain-river-light strain-river 30
@@ -215,6 +229,8 @@ jobs:
           shoot 17l-activity-indoor-light activity-indoor 20
           shoot 18l-workout-start-light workout-start 15
           shoot 19l-live-ride-light live-ride 20
+          shoot 19el-live-jog-light live-jog 20
+          shoot 19fl-live-gym-light live-gym 20
           fi
           ls -la shots
           if [ -n "$FAIL" ]; then

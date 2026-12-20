@@ -98,6 +98,12 @@ struct ActivitiesV3View: View {
         case .liveRide:
             liveSession = SupabaseClient.WorkoutSession(id: "mock-live", typeKey: "cardio_bike", label: "Indoor bike", emoji: "🚴",
                                                         startedAt: Date().addingTimeInterval(-1460), tracksDistance: false, tracksLoad: false)
+        case .liveJog:
+            liveSession = SupabaseClient.WorkoutSession(id: "mock-jog", typeKey: "run", label: "Run", emoji: "🏃",
+                                                        startedAt: Date().addingTimeInterval(-1120), tracksDistance: true, tracksLoad: false)
+        case .liveGym:
+            liveSession = SupabaseClient.WorkoutSession(id: "mock-gym", typeKey: "strength", label: "Gym", emoji: "🏋️",
+                                                        startedAt: Date().addingTimeInterval(-1680), tracksDistance: false, tracksLoad: false)
         default: break
         }
     }
@@ -891,7 +897,7 @@ enum ActivityMock {
 
     static var active: Bool {
         switch LucidScreen.current {
-        case .activities, .activityRoute, .activityRouteLow, .activityIndoor, .workoutStart, .liveRide: return true
+        case .activities, .activityRoute, .activityRouteLow, .activityIndoor, .workoutStart, .liveRide, .liveJog, .liveGym: return true
         default: return false
         }
     }

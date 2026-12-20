@@ -39,6 +39,15 @@ class BLEManager: NSObject, ObservableObject {
     @Published var smartWakePlan: SmartWakePlan?
     @Published var smartWakeStatus: SmartWakeStatus?
 
+    static let napArmedKey = "lucid_nap_armed"
+    @Published var napArmed: Bool = UserDefaults.standard.bool(forKey: BLEManager.napArmedKey)
+    @Published var activeNap: SupabaseClient.NapStatus?
+    @Published var strapVoltageMv: Int?
+    @Published var strapStateOfHealthPct: Int?
+    private var isNapAlarmRinging: Bool = false
+    private var lastNapPollAt: Date = .distantPast
+    private var lastRoutineConsolePushAt: Date = .distantPast
+
     @UIGated var battery: Double = 0
     @UIGated var deviceClock: Date?
     @UIGated var isWorn: Bool = false
@@ -675,8 +684,13 @@ class BLEManager: NSObject, ObservableObject {
             guard let self = self else { return }
             let sid = note.userInfo?["session_id"] as? String
             let reason = (note.userInfo?["reason"] as? String) ?? "unknown"
-            self.log("Received .lucidSmartWakeFire — session=\(sid?.prefix(8) ?? "?") reason=\(reason)")
-            self.runSmartWakeActuator(sessionId: sid, reason: reason)
+            if reason.hasPrefix("nap_") {
+                self.log("Received nap wake nudge — session=\(sid?.prefix(8) ?? "?") reason=\(reason)")
+                self.runNapWakeActuator(sessionId: sid, reason: reason)
+            } else {
+                self.log("Received .lucidSmartWakeFire — session=\(sid?.prefix(8) ?? "?") reason=\(reason)")
+                self.runSmartWakeActuator(sessionId: sid, reason: reason)
+            }
         }
 
         // Lock-screen "Stop Alarm" kill switch. AppDelegate's UNUserNotification-
@@ -1664,7 +1678,7 @@ class BLEManager: NSObject, ObservableObject {
                 self.armRawStream(generation: armGen)
                 self.supabase.pushWhoopEvent(type: "imu_enable_sent", data: ["seq": "107[1,1]->108[1,1]->106[1,1]->81[u32 600000ms]", "version": "v105"])
             }
-        } else {
+        } else if !LiveWorkout.isOn {
             rawArmGeneration += 1   // kills any re-arm chain from an earlier connect
             bleQueue.asyncAfter(deadline: .now() + 2.6) { [weak self] in
                 guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
@@ -3770,10 +3784,16 @@ extension BLEManager: CBPeripheralDelegate {
             if let s = parsed.socPct { ed["soc_pct"] = s }
             if let c = parsed.cycleCount { ed["cycle_count"] = c }
             if let h = parsed.stateOfHealthPct { ed["state_of_health_pct"] = h }
+            if let cur = parsed.currentMa { ed["current_ma"] = cur }
+            if parsed.voltageMv != nil || parsed.stateOfHealthPct != nil {
+                DispatchQueue.main.async {
+                    if let v = parsed.voltageMv { self.strapVoltageMv = v }
+                    if let h = parsed.stateOfHealthPct { self.strapStateOfHealthPct = h }
+                }
+            }
             if !ed.isEmpty {
                 log("Extended battery (MAX77818): \(ed)")
             }
-            // Always push — even unparseable rows carry raw_bytes for later decode.
             supabase.pushWhoopEvent(
                 type: "extended_battery",
                 data: ed.isEmpty ? nil : ed,
@@ -3840,6 +3860,17 @@ extension BLEManager: CBPeripheralDelegate {
                         key: "strap_clock",
                         value: "read=\(clockReadsThisConnection == 1 ? "before_set" : "after_set") strap_unix=\(Int(date.timeIntervalSince1970)) offset_s=\(offset)"
                     )
+                }
+                if abs(offset) > 90 && clockReadsThisConnection == 1, let p = self.peripheral, let c = self.cmdToStrap {
+                    log("Auto-healing strap clock drift (\(offset)s)")
+                    for pkt in WhoopProtocol.setClockPackets(now: realNow) {
+                        p.writeValue(pkt, for: c, type: .withResponse)
+                    }
+                    bleQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        guard let self, let p2 = self.peripheral, let c2 = self.cmdToStrap else { return }
+                        p2.writeValue(WhoopProtocol.clockPacket(), for: c2, type: .withResponse)
+                    }
+                    supabase.pushDebugLog(key: "strap_clock_auto_healed", value: "prior_offset_s=\(offset)")
                 }
             }
         } else if cmd == WhoopCommand.getHelloHarvard.rawValue && packet.data.count > 116 {
@@ -4009,8 +4040,16 @@ extension BLEManager: CBPeripheralDelegate {
             let parsed = WhoopProtocol.parseExtendedBattery(packet.data)
             var ed: [String: Any] = [:]
             if let v = parsed.voltageMv { ed["voltage_mv"] = v }
+            if let sc = parsed.socPct { ed["soc_pct"] = sc }
             if let c = parsed.cycleCount { ed["cycle_count"] = c }
             if let s = parsed.stateOfHealthPct { ed["state_of_health_pct"] = s }
+            if let cur = parsed.currentMa { ed["current_ma"] = cur }
+            if parsed.voltageMv != nil || parsed.stateOfHealthPct != nil {
+                DispatchQueue.main.async {
+                    if let v = parsed.voltageMv { self.strapVoltageMv = v }
+                    if let h = parsed.stateOfHealthPct { self.strapStateOfHealthPct = h }
+                }
+            }
             supabase.pushWhoopEvent(type: "extended_battery", data: ed.isEmpty ? nil : ed, rawBytes: packet.data)
 
         default:
@@ -5095,11 +5134,17 @@ extension BLEManager: CBPeripheralDelegate {
     /// when nothing is actually firing.
     func stopAlarm(reason: String) {
         evt("alarm_stopped", "reason=\(reason)")
-        // Clear FIRST: isAlarmRinging must read false the moment this returns,
-        // or the next double tap 10s later reads as another alarm-stop instead
-        // of the quick-tag it is.
+        let wasNapAlarm = isNapAlarmRinging || napArmed
         lastAlarmFireAt = nil
+        isNapAlarmRinging = false
         cancelWakeHapticRamp()
+        cancelAlarmBuzzChain(idPrefix: "lucid_nap_alarm")
+        cancelNapHardCapBackup()
+        if wasNapAlarm {
+            Task { [weak self] in await self?.stopSmartNap(reason: reason) }
+            log("Nap alarm stopped by user — reason=\(reason)")
+            return
+        }
         cancelAlarmBuzzChain(idPrefix: "lucid_smart_alarm")
         cancelFallbackAlarm()
         cancelSmartWakeBackup()
@@ -5236,6 +5281,115 @@ extension BLEManager: CBPeripheralDelegate {
         if let st = st, st.armed != self.smartWakeArmed {
             setSmartWakeArmed(st.armed)
         }
+        await refreshNapStatus()
+    }
+
+    // MARK: - v260 Smart Nap (onset + N3-precursor wake + unconditional local backstop)
+
+    private static let napBackstopIds = ["lucid_nap_backstop_0", "lucid_nap_backstop_1", "lucid_nap_backstop_2"]
+
+    private func setNapArmed(_ armed: Bool) {
+        UserDefaults.standard.set(armed, forKey: Self.napArmedKey)
+        DispatchQueue.main.async { self.napArmed = armed }
+    }
+
+    @discardableResult
+    func startSmartNap(mode: String = "power", lightsOff: Bool = true) async -> SupabaseClient.NapStatus? {
+        let hardCapMin = mode == "cycle90" ? 115 : 38
+        // Unconditional OS-level critical backstop scheduled immediately at tap so phone offline/BLE drop never oversleeps.
+        scheduleNapHardCapBackup(at: Date().addingTimeInterval(Double(hardCapMin) * 60.0), mode: mode)
+        LiveWorkout.begin(startedAt: Date())
+        setNapArmed(true)
+        guard let st = await supabase.napStart(mode: mode, lightsOff: lightsOff) else {
+            let localFallback = SupabaseClient.NapStatus(
+                active: true, sessionId: nil, status: "armed", mode: mode,
+                targetAsleepMin: mode == "cycle90" ? 90 : 18, hardCapMin: hardCapMin,
+                hardCapAt: Date().addingTimeInterval(Double(hardCapMin) * 60.0),
+                hardCapLabel: nil, remainingCapSec: hardCapMin * 60, onsetLabel: nil,
+                asleepMin: 0, lightsOffOnSleep: lightsOff, lightsOffSent: false,
+                strapStreaming: connectionState == .streaming, wakeReason: nil,
+                note: "Local hard backstop armed (\(hardCapMin) min)"
+            )
+            DispatchQueue.main.async { self.activeNap = localFallback }
+            evt("nap_started_offline_backstop", "mode=\(mode) capMin=\(hardCapMin)")
+            return localFallback
+        }
+        if let capAt = st.hardCapAt {
+            scheduleNapHardCapBackup(at: capAt, mode: st.mode)
+        }
+        DispatchQueue.main.async { self.activeNap = st }
+        evt("nap_started", "mode=\(st.mode) target=\(st.targetAsleepMin)m cap=\(st.hardCapMin)m")
+        return st
+    }
+
+    func stopSmartNap(reason: String = "stopped_by_you") async {
+        isNapAlarmRinging = false
+        cancelWakeHapticRamp()
+        cancelAlarmBuzzChain(idPrefix: "lucid_nap_alarm")
+        cancelNapHardCapBackup()
+        LiveWorkout.end()
+        setNapArmed(false)
+        _ = await supabase.napStop(reason: reason)
+        DispatchQueue.main.async { self.activeNap = nil }
+        evt("nap_stopped", "reason=\(reason)")
+    }
+
+    func refreshNapStatus() async {
+        guard let st = await supabase.fetchNapStatus() else { return }
+        DispatchQueue.main.async { self.activeNap = st.active ? st : nil }
+        if st.active != napArmed { setNapArmed(st.active) }
+        if st.status == "fired" {
+            await MainActor.run {
+                self.runNapWakeActuator(sessionId: st.sessionId, reason: st.wakeReason ?? "nap_fired")
+            }
+        } else if !st.active {
+            cancelNapHardCapBackup()
+        }
+    }
+
+    func runNapWakeActuator(sessionId: String?, reason: String) {
+        if recentlyActuated() { return }
+        markActuatorFired(sessionId: sessionId)
+        isNapAlarmRinging = true
+        evt("nap_wake_fire", "reason=\(reason) session=\(sessionId?.prefix(8) ?? "?")")
+        fireWakeHapticRamp(reasonLabel: "nap_wake reason=\(reason)")
+        scheduleAlarmBuzzChain(
+            title: "Nap complete",
+            body: reason == "nap_n3_precursor"
+                ? "Waking right before deep slow-wave sleep — zero grogginess."
+                : "Clean wake window reached.",
+            count: 2, spacingSec: 8, firstDelaySec: 0.1,
+            idPrefix: "lucid_nap_alarm"
+        )
+        cancelNapHardCapBackup()
+    }
+
+    private func scheduleNapHardCapBackup(at capDate: Date, mode: String) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: Self.napBackstopIds)
+        let baseDelay = max(10.0, capDate.timeIntervalSinceNow)
+        let offsets: [TimeInterval] = [0, 20, 45]
+        for (idx, off) in offsets.enumerated() {
+            let content = UNMutableNotificationContent()
+            content.title = "Nap limit reached"
+            content.body = mode == "cycle90" ? "Full-cycle nap backstop — time to get up." : "Anti-groggy nap backstop — get up before deep crash."
+            content.sound = .defaultCritical
+            content.interruptionLevel = .critical
+            content.categoryIdentifier = "LUCID_ALARM"
+            content.userInfo = ["source": "lucid-nap-backstop", "reason": "nap_hard_cap"]
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: baseDelay + off, repeats: false)
+            center.add(UNNotificationRequest(identifier: Self.napBackstopIds[idx], content: content, trigger: trigger))
+        }
+    }
+
+    private func cancelNapHardCapBackup() {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: Self.napBackstopIds)
+    }
+
+    private func pollActiveNapIfNeeded() {
+        guard napArmed, Date().timeIntervalSince(lastNapPollAt) >= 20 else { return }
+        lastNapPollAt = Date()
+        Task { [weak self] in await self?.refreshNapStatus() }
     }
 
     /// Independent hard-deadline backup for an armed night — one critical
@@ -5541,6 +5695,9 @@ extension BLEManager: CBPeripheralDelegate {
                 // Feed HR to health engine (sleep stage + smart alarm + strain + body battery)
                 healthEngine.addHRReading(Int(reading.heartRate))
                 SteadyZoneCoach.shared.feed(Int(reading.heartRate))
+                JogZoneCoach.shared.feed(Int(reading.heartRate))
+                GymRestCoach.shared.feed(Int(reading.heartRate))
+                pollActiveNapIfNeeded()
                 sampleRSSI()
                 healthEngine.updateStrain(hr: Int(reading.heartRate))
                 healthEngine.updateBodyBattery(hr: Int(reading.heartRate))
@@ -5742,9 +5899,14 @@ extension BLEManager: CBPeripheralDelegate {
         } else if packet.type == PacketType.imuRealtime.rawValue || packet.type == 51 {
             handleIMUData(packet)
         } else if packet.type == PacketType.consoleLogs.rawValue {
-            // Firmware debug output — push raw text to whoop_events for later analysis.
             let printable = packet.data.filter { ($0 >= 0x20 && $0 < 0x7F) || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }
             let logText = String(data: printable, encoding: .ascii) ?? ""
+            let lower = logText.lowercased()
+            let isImportant = lower.contains("err") || lower.contains("fault") || lower.contains("assert")
+                || lower.contains("panic") || lower.contains("afe") || lower.contains("reset")
+            let now = Date()
+            guard isImportant || (!LiveWorkout.isOn && now.timeIntervalSince(lastRoutineConsolePushAt) >= 300) else { return }
+            if !isImportant { lastRoutineConsolePushAt = now }
             let hex = packet.data.prefix(64).map { String(format: "%02x", $0) }.joined(separator: " ")
             if !logText.isEmpty || packet.data.count > 0 {
                 supabase.pushWhoopEvent(
