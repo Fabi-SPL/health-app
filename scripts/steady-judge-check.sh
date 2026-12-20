@@ -222,7 +222,9 @@ for i in 0..<20 { jog.step(hr: 126, now: t0.addingTimeInterval(Double(i))) }
 for i in 20..<38 { jog.step(hr: 156, now: t0.addingTimeInterval(Double(i))) }
 check("jog interval detector catches sprint surge", jog.intervals == 1 && jog.phase == .sprintSurge && jog.peakHR == 156)
 for i in 38..<55 { jog.step(hr: 130, now: t0.addingTimeInterval(Double(i))) }
-check("jog interval detector enters recovery after sprint", jog.phase == .sprintRecovery)
+check("jog interval detector holds recovery phase after sprint without double-counting", jog.phase == .sprintRecovery && jog.intervals == 1)
+for i in 55..<88 { jog.step(hr: 124, now: t0.addingTimeInterval(Double(i))) }
+check("jog interval detector returns to steady band once settled", jog.phase == .steadyInBand && jog.intervals == 1)
 
 // 6. GymRestJudge (auto set + post-rack peak -> recovering -> ready)
 var gym = GymRestJudge()

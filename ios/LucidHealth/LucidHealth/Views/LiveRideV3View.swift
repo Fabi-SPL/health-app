@@ -931,6 +931,7 @@ struct JogIntervalJudge {
     private var inSurge: Bool = false
     private var surgePeak: Double = 0
     private var surgeStart: Date? = nil
+    private var recoveryStart: Date? = nil
     private var lastAt: Date? = nil
 
     mutating func configure(low l: Double, high h: Double, intervals iv: Bool) {
@@ -956,12 +957,23 @@ struct JogIntervalJudge {
 
         if intervalMode {
             if !inSurge {
-                if avg >= high || (avg - ref >= 10.0 && avg >= low + 6.0) {
+                let recAge = recoveryStart.map { now.timeIntervalSince($0) }
+                let canStartNewSurge = recAge == nil || recAge! >= 10.0
+                if canStartNewSurge && (avg >= high || (avg - ref >= 10.0 && avg >= low + 6.0)) {
                     inSurge = true
+                    recoveryStart = nil
                     surgePeak = avg
                     surgeStart = now
                     intervals += 1
                     phase = .sprintSurge
+                } else if let age = recAge {
+                    let settledThreshold = low + (high - low) * 0.45
+                    if age < 25.0 || (age < 60.0 && avg > settledThreshold) {
+                        phase = .sprintRecovery
+                    } else {
+                        recoveryStart = nil
+                        phase = avg >= low ? .steadyInBand : .warmup
+                    }
                 } else {
                     phase = avg >= low ? .steadyInBand : .warmup
                 }
@@ -970,6 +982,7 @@ struct JogIntervalJudge {
                 let held = surgeStart.map { now.timeIntervalSince($0) } ?? 0
                 if held >= 12.0 && (surgePeak - avg >= 8.0 || avg < high - 6.0) {
                     inSurge = false
+                    recoveryStart = now
                     phase = .sprintRecovery
                 } else {
                     phase = .sprintSurge
