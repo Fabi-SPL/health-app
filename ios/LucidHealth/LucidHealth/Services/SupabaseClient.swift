@@ -4468,7 +4468,10 @@ extension SupabaseClient {
     func workoutStart(type: String) async -> WorkoutSession? {
         do {
             let rows = try await rpcRows("workout_start", ["p_type": type, "p_user_id": userId])
-            if let first = rows.first { return workoutSession(from: first) }
+            if let first = rows.first, let s = workoutSession(from: first) {
+                LiveWorkout.begin(startedAt: s.startedAt)
+                return s
+            }
             return nil
         } catch {
             log("workout_start failed: \(error.localizedDescription)")
@@ -4647,6 +4650,61 @@ extension SupabaseClient {
     func fetchNapStatus() async -> NapStatus? {
         guard let obj = await callJsonObjectRPC("nap_status", ["p_user_id": userId]) else { return nil }
         return decodeNapStatus(obj)
+    }
+
+    struct PartnerNextTouch: Equatable {
+        let id: String
+        let kind: PartnerTouchKind
+        let requestedAt: Date
+    }
+
+    func fetchPartnerNextTouch() async -> PartnerNextTouch? {
+        let requestedAt = Date()
+        do {
+            try await ensureAuth()
+            guard let token = accessToken,
+                  let url = URL(string: "\(baseURL)/rest/v1/rpc/partner_next_touch") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 4.0
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = Data("{}".utf8)
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300 else { return nil }
+            guard let obj = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any],
+                  let id = obj["id"] as? String,
+                  UUID(uuidString: id) != nil,
+                  let kindRaw = obj["kind"] as? String,
+                  let kind = PartnerTouchKind(rawValue: kindRaw) else {
+                return nil
+            }
+            return PartnerNextTouch(id: id, kind: kind, requestedAt: requestedAt)
+        } catch {
+            return nil
+        }
+    }
+
+    func markPartnerTouchDelivered(id: String) async -> Bool {
+        guard UUID(uuidString: id) != nil else { return false }
+        do {
+            try await ensureAuth()
+            guard let token = accessToken,
+                  let url = URL(string: "\(baseURL)/rest/v1/rpc/partner_touch_delivered") else { return false }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 5.0
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["p_id": id])
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300 else { return false }
+            return ((try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? Bool) ?? false
+        } catch {
+            return false
+        }
     }
 
     private func decodeSleepLights(_ p: [String: Any]) -> SleepLightsStatus {

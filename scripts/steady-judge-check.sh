@@ -275,14 +275,89 @@ let evt63Charge = WhoopProtocol.parseExtendedBattery(hexData("00e958216bf8671c00
 check("Event 63 charging extended battery parses 3966 mV and positive charging current",
       evt63Charge.voltageMv == 3966 && (evt63Charge.currentMa ?? 0) > 150.0)
 
-// 8. StrapHapticGate, stopHapticsBurstPackets (no CMD 79), DoubleTapRouter, and ImAwakeSuppressionGate
+// 8. StrapHapticGate, PartnerTouchGate, stopHapticsBurstPackets (no CMD 79), DoubleTapRouter, and ImAwakeSuppressionGate
 check("haptic gate allows smartAlarm", StrapHapticGate.decide(reason: .smartAlarm, allowNapWake: true) == true)
 check("haptic gate allows napWake when enabled and blocks when disabled",
       StrapHapticGate.decide(reason: .napWake, allowNapWake: true) == true &&
       StrapHapticGate.decide(reason: .napWake, allowNapWake: false) == false)
+check("haptic gate denies partnerTouch by default and allows only behind explicit condition",
+      StrapHapticGate.decide(reason: .partnerTouch) == false &&
+      StrapHapticGate.decide(reason: .partnerTouch, allowNapWake: true, allowPartnerTouch: false) == false &&
+      StrapHapticGate.decide(reason: .partnerTouch, allowNapWake: true, allowPartnerTouch: true) == true)
 let deniedReasons: [StrapHapticReason] = [.imAwake, .doubleTap, .preAlarmMicroPing, .workoutCoach, .lowBattery, .strainLimit, .reconnect, .debugTest]
-check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest",
-      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true) })
+check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest even when partnerTouch allowed",
+      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true, allowPartnerTouch: true) })
+
+check("PartnerTouchGate allows fresh awake server decision with live worn pulse and no alarm/nap/workout",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0.addingTimeInterval(-1.2),
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-1.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .allowed)
+check("PartnerTouchGate fails closed on null/missing server decision (asleep, offline, timeout, RPC error)",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: nil, requestedAt: nil,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-1.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .missingServerDecision)
+check("PartnerTouchGate fails closed when decision ages past 5s (sleep onset or iOS suspension between fetch and write)",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0.addingTimeInterval(-5.5),
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-1.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .staleServerDecision)
+check("PartnerTouchGate fails closed on stale/missing pulse, off-wrist, BLE disconnect, history sync, alarm, nap, workout, and duplicate id",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-20.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .missingOrStalePulse &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: false,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .strapOffWrist &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: false, hasWritableStrap: false, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .notStreaming &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: true,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .historySyncing &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: true, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .alarmRinging &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: true, isWorkoutActive: false, now: t0
+      ) == .napActive &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: true, now: t0
+      ) == .workoutActive &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: ["11111111-1111-1111-1111-111111111111"], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .duplicateTouch)
 
 let stopBurst = WhoopProtocol.stopHapticsBurstPackets()
 let parsedStops = stopBurst.compactMap { WhoopProtocol.parsePacket($0) }
@@ -295,6 +370,11 @@ check("double tap during history sync is dropped so flash backfill never replays
       DoubleTapRouter.route(isDownloadingHistory: true, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .dropHistoryReplay)
 check("double tap during active ringing alarm silences alarm without emitting or buzzing",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, rawData: rawTapBytes, now: t0) == .silenceRingingAlarm)
+check("post-alarm bounce within 10s of silencing Smart Nap or wake alarm is dropped (cannot match <30m pre-nap heart)",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-3.5), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "post_alarm_bounce") &&
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-12.0), rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+check("strap vibration during partner touch motor window cannot self-trigger a false double-tap back",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, partnerMotorQuietUntil: t0.addingTimeInterval(0.6), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "partner_motor_active"))
 check("live double tap emits raw event with exact strap timestamp only",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
 

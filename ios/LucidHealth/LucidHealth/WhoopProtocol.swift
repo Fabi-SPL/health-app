@@ -78,6 +78,7 @@ enum WhoopEvent: UInt8 {
 enum StrapHapticReason: String, CaseIterable {
     case smartAlarm        = "smart_alarm"
     case napWake           = "nap_wake"
+    case partnerTouch      = "partner_touch"
     case imAwake           = "im_awake"
     case doubleTap         = "double_tap"
     case preAlarmMicroPing = "pre_alarm_micro_ping"
@@ -89,25 +90,156 @@ enum StrapHapticReason: String, CaseIterable {
 }
 
 enum StrapHapticGate {
-    static func decide(reason: StrapHapticReason, allowNapWake: Bool = true) -> Bool {
+    static func decide(
+        reason: StrapHapticReason,
+        allowNapWake: Bool = true,
+        allowPartnerTouch: Bool = false
+    ) -> Bool {
         switch reason {
         case .smartAlarm: return true
         case .napWake:    return allowNapWake
+        case .partnerTouch: return allowPartnerTouch
         default:          return false
         }
+    }
+}
+
+enum PartnerTouchKind: String, CaseIterable, Equatable {
+    case long   = "long"
+    case double = "double"
+    case beat   = "beat"
+
+    var pulseWindows: [(start: Double, stop: Double)] {
+        switch self {
+        case .long:
+            return [(0.0, 1.15)]
+        case .double:
+            return [(0.0, 0.26), (0.48, 0.74)]
+        case .beat:
+            return [(0.0, 0.18), (0.30, 0.50), (1.02, 1.20), (1.32, 1.52)]
+        }
+    }
+
+    var selfMotorQuietSec: TimeInterval {
+        (pulseWindows.last?.stop ?? 1.2) + 0.75
+    }
+}
+
+enum PartnerTouchBlockReason: String, Equatable {
+    case allowed               = "allowed"
+    case notStreaming          = "not_streaming"
+    case strapOffWrist         = "strap_off_wrist"
+    case missingOrStalePulse   = "missing_or_stale_pulse"
+    case historySyncing        = "history_syncing"
+    case alarmRinging          = "alarm_ringing"
+    case napActive             = "nap_active"
+    case workoutActive         = "workout_active"
+    case missingServerDecision = "missing_server_decision"
+    case staleServerDecision   = "stale_server_decision"
+    case duplicateTouch        = "duplicate_touch"
+}
+
+enum PartnerTouchGate {
+    static let maxPulseAgeSec: TimeInterval = 15.0
+    static let maxDecisionAgeSec: TimeInterval = 5.0
+
+    static func evaluateLocalPreconditions(
+        isStreaming: Bool,
+        hasWritableStrap: Bool,
+        isWorn: Bool,
+        heartRate: Int,
+        lastPulseAt: Date?,
+        isDownloadingHistory: Bool,
+        isAlarmRinging: Bool,
+        isNapActive: Bool,
+        isWorkoutActive: Bool,
+        now: Date = Date()
+    ) -> PartnerTouchBlockReason {
+        guard isStreaming, hasWritableStrap else { return .notStreaming }
+        guard isWorn else { return .strapOffWrist }
+        guard heartRate >= 30, heartRate <= 220,
+              let pulseAt = lastPulseAt,
+              now.timeIntervalSince(pulseAt) >= -1.0,
+              now.timeIntervalSince(pulseAt) <= maxPulseAgeSec else {
+            return .missingOrStalePulse
+        }
+        if isDownloadingHistory { return .historySyncing }
+        if isAlarmRinging { return .alarmRinging }
+        if isNapActive { return .napActive }
+        if isWorkoutActive { return .workoutActive }
+        return .allowed
+    }
+
+    static func evaluateDelivery(
+        touchId: String?,
+        requestedAt: Date?,
+        alreadyDeliveredIds: Set<String>,
+        isStreaming: Bool,
+        hasWritableStrap: Bool,
+        isWorn: Bool,
+        heartRate: Int,
+        lastPulseAt: Date?,
+        isDownloadingHistory: Bool,
+        isAlarmRinging: Bool,
+        isNapActive: Bool,
+        isWorkoutActive: Bool,
+        now: Date = Date()
+    ) -> PartnerTouchBlockReason {
+        let local = evaluateLocalPreconditions(
+            isStreaming: isStreaming,
+            hasWritableStrap: hasWritableStrap,
+            isWorn: isWorn,
+            heartRate: heartRate,
+            lastPulseAt: lastPulseAt,
+            isDownloadingHistory: isDownloadingHistory,
+            isAlarmRinging: isAlarmRinging,
+            isNapActive: isNapActive,
+            isWorkoutActive: isWorkoutActive,
+            now: now
+        )
+        if local != .allowed { return local }
+        guard let id = touchId, !id.isEmpty, let decisionAt = requestedAt else {
+            return .missingServerDecision
+        }
+        let decisionAge = now.timeIntervalSince(decisionAt)
+        guard decisionAge >= -1.0, decisionAge <= maxDecisionAgeSec else {
+            return .staleServerDecision
+        }
+        if alreadyDeliveredIds.contains(id) {
+            return .duplicateTouch
+        }
+        return .allowed
     }
 }
 
 enum DoubleTapAction: Equatable {
     case dropHistoryReplay
     case silenceRingingAlarm
+    case dropIgnoredTap(reason: String)
     case emitRawOnly(strapUnix: UInt32)
 }
 
 enum DoubleTapRouter {
-    static func route(isDownloadingHistory: Bool, isAlarmRinging: Bool, rawData: Data, now: Date = Date()) -> DoubleTapAction {
+    static let postAlarmBounceSec: TimeInterval = 10.0
+
+    static func route(
+        isDownloadingHistory: Bool,
+        isAlarmRinging: Bool,
+        lastAlarmSilenceAt: Date? = nil,
+        partnerMotorQuietUntil: Date? = nil,
+        rawData: Data,
+        now: Date = Date()
+    ) -> DoubleTapAction {
         if isDownloadingHistory { return .dropHistoryReplay }
         if isAlarmRinging { return .silenceRingingAlarm }
+        if let silencedAt = lastAlarmSilenceAt,
+           now.timeIntervalSince(silencedAt) >= 0,
+           now.timeIntervalSince(silencedAt) < postAlarmBounceSec {
+            return .dropIgnoredTap(reason: "post_alarm_bounce")
+        }
+        if let quietUntil = partnerMotorQuietUntil, now < quietUntil {
+            return .dropIgnoredTap(reason: "partner_motor_active")
+        }
         return .emitRawOnly(strapUnix: WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now))
     }
 }
