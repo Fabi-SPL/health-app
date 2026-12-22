@@ -20,10 +20,14 @@ on:
         description: Upload to TestFlight (off = prove signing only)
         type: boolean
         default: true
+      runner:
+        description: GitHub macOS runner label when macos-15 arm64 is queued
+        type: string
+        default: 'macos-15'
 
 jobs:
   testflight:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
       - name: Checkout
