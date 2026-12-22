@@ -72,6 +72,55 @@ enum WhoopEvent: UInt8 {
     case rawDataOff         = 47
     case hapticsFired       = 60   // Strap confirms haptic pattern fired
     case extendedBattery    = 63   // Richer battery telemetry
+    case hapticsTerminated  = 100  // Strap confirms haptic sequence ended
+}
+
+enum StrapHapticReason: String, CaseIterable {
+    case smartAlarm        = "smart_alarm"
+    case napWake           = "nap_wake"
+    case imAwake           = "im_awake"
+    case doubleTap         = "double_tap"
+    case preAlarmMicroPing = "pre_alarm_micro_ping"
+    case workoutCoach      = "workout_coach"
+    case lowBattery        = "low_battery"
+    case strainLimit       = "strain_limit"
+    case reconnect         = "reconnect"
+    case debugTest         = "debug_test"
+}
+
+enum StrapHapticGate {
+    static func decide(reason: StrapHapticReason, allowNapWake: Bool = true) -> Bool {
+        switch reason {
+        case .smartAlarm: return true
+        case .napWake:    return allowNapWake
+        default:          return false
+        }
+    }
+}
+
+enum DoubleTapAction: Equatable {
+    case dropHistoryReplay
+    case silenceRingingAlarm
+    case emitRawOnly(strapUnix: UInt32)
+}
+
+enum DoubleTapRouter {
+    static func route(isDownloadingHistory: Bool, isAlarmRinging: Bool, rawData: Data, now: Date = Date()) -> DoubleTapAction {
+        if isDownloadingHistory { return .dropHistoryReplay }
+        if isAlarmRinging { return .silenceRingingAlarm }
+        return .emitRawOnly(strapUnix: WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now))
+    }
+}
+
+enum ImAwakeSuppressionGate {
+    static let suppressionWindowSec: TimeInterval = 6 * 3600
+
+    static func shouldSuppressSmartWake(now: Date, lastImAwakeAt: Date?, lastSmartWakeArmedAt: Date?) -> Bool {
+        guard let tapAt = lastImAwakeAt else { return false }
+        if let armedAt = lastSmartWakeArmedAt, armedAt > tapAt { return false }
+        let elapsed = now.timeIntervalSince(tapAt)
+        return elapsed >= 0 && elapsed < suppressionWindowSec
+    }
 }
 
 // MARK: - Temperature Parsing
@@ -353,6 +402,19 @@ struct WhoopProtocol {
     /// Stop any currently playing haptic pattern
     static func stopHapticsPacket() -> Data {
         buildPacket(type: .command, cmd: .stopHaptics, data: Data([0x00]))
+    }
+
+    static func stopHapticsBurstPackets() -> [Data] {
+        [stopHapticsPacket(), stopHapticsPacket(), stopHapticsPacket()]
+    }
+
+    static func parseDoubleTapTimestamp(_ data: Data, fallback: Date = Date()) -> UInt32 {
+        if data.count >= 5 {
+            let s = data.startIndex
+            let unix = UInt32(data[s + 1]) | (UInt32(data[s + 2]) << 8) | (UInt32(data[s + 3]) << 16) | (UInt32(data[s + 4]) << 24)
+            if unix >= 1_600_000_000 && unix <= 2_500_000_000 { return unix }
+        }
+        return UInt32(max(0, fallback.timeIntervalSince1970))
     }
 
     // MARK: - LED / Optical Experiments

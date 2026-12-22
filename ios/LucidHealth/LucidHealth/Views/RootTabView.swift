@@ -39,10 +39,6 @@ struct RootTabView: View {
             }
 
             V3TabBar(selected: $selectedTab)
-                .sheet(isPresented: $bleManager.showDoubleTapSheet) {
-                    QuickTagSheet(ble: bleManager)
-                        .environmentObject(bleManager)
-                }
         }
         .ignoresSafeArea(.keyboard)
         .environment(\.selectTab) { selectedTab = $0 }

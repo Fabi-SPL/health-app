@@ -354,11 +354,20 @@ extension TodayV3Screen {
     var awakeRow: some View {
         if hour >= 4, hour < 12, mode != .early {
             if awakeTapDate == todayKey {
-                Text("Alarm off for this morning")
-                    .font(V3Font.text(13))
-                    .foregroundStyle(V3.t2)
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(V3.green)
+                    Text("Awake logged · alarm off for this morning")
+                        .font(V3Font.text(13, .semibold))
+                        .foregroundStyle(V3.t1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(V3.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
                 V3Button(title: "I'm awake", symbol: "sun.max.fill") {
+                    DS.Haptic.success()
                     ble.imAwake()
                     awakeTapDate = todayKey
                 }
@@ -678,6 +687,7 @@ extension TodayV3Screen {
                     .multilineTextAlignment(.center)
                     .padding(.bottom, 4)
                 V3Button(title: "Get up now", symbol: "sun.max", secondary: true) {
+                    DS.Haptic.success()
                     ble.imAwake()
                     awakeTapDate = todayKey
                     handledDate = todayKey

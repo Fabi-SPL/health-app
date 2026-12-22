@@ -349,22 +349,7 @@ extension HealthEngine {
             microPingFiredToday = false
         }
 
-        // Pre-alarm micro-ping — 20-25 min before window start, fire a single
-        // gentle haptic to briefly arouse → re-enter N1/N2 → guarantees a
-        // clean light-sleep detection window at wake time.
-        // Alcohol nights skip the pre-wake micro-ping entirely — we do NOT want
-        // to arouse him early; the back-half rebound is the recovery he needs.
-        if alarmEnabled && !microPingFiredToday && !microPingFiredPersistedToday && alarmWindowStart > 0 && !alcoholActive {
-            let microPingStart = alarmWindowStart - 25
-            let microPingEnd = alarmWindowStart - 20
-            if minuteOfDay >= microPingStart && minuteOfDay <= microPingEnd {
-                microPingFiredToday = true
-                persistMicroPingFired()
-                microPingLastFireDate = now
-                preAlarmMicroPingCallback?()
-                print("[SmartAlarm] MICRO-PING fired at \(minuteOfDay / 60):\(String(format: "%02d", minuteOfDay % 60)) — seeding N1 transition")
-            }
-        }
+        // Pre-alarm micro-ping disabled: only the actual wake alarm may vibrate the strap.
 
         // Log alarm state every 5 min inside the window for debugging
         if alarmEnabled && !alarmFiredToday && minuteOfDay >= alarmWindowStart && minuteOfDay <= alarmWindowEnd {
@@ -545,17 +530,13 @@ extension HealthEngine {
     /// server-side. The returned values overwrite local @Published vars so the
     /// UI reflects server truth. Eliminates the cache-overwrite race that kept
     /// recovery stuck at stale values for weeks.
-    func manualWakeUp() {
-        // Kill any ringing alarm FIRST, above both guards below. Tapping "I'm
-        // awake" while the strap is buzzing obviously means stop, and this used
-        // to do nothing about it - the tap closed the sleep session and left the
-        // ramp running. Posted rather than called directly: HealthEngine has no
-        // BLEManager reference, the same decoupling the lock-screen Stop Alarm
-        // action already uses. No-op when nothing is firing.
-        NotificationCenter.default.post(
-            name: .lucidStopAlarm, object: nil,
-            userInfo: ["source": "im_awake_button"]
-        )
+    func manualWakeUp(postStopNotification: Bool = true) {
+        if postStopNotification {
+            NotificationCenter.default.post(
+                name: .lucidStopAlarm, object: nil,
+                userInfo: ["source": "im_awake_button"]
+            )
+        }
         let wakeHour = Calendar.current.component(.hour, from: Date())
         let canCloseMorning = wakeHour >= 4 && wakeHour < 21
         guard sleepDetected || sleepStartTime != nil || canCloseMorning else {

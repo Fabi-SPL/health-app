@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// QuickTagSheet — opens when the Whoop strap is double-tapped (sets
-/// BLEManager.showDoubleTapSheet = true).
+/// QuickTagSheet — legacy quick-tag picker (Whoop double-tap trigger disabled; raw double_tap reserved for external session).
 ///
 /// Layout (top to bottom):
 ///   1. "Recent" — top 6 most-used items (frequency × recency decay).

@@ -67,9 +67,6 @@ struct TodayView: View {
         regularContent
         .background(DS.Colors.ground)
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $bleManager.showDoubleTapSheet) {
-            QuickTagSheet(ble: bleManager)
-        }
         // Wind-down takeover — comes up once per night when wind-down mode opens.
         .fullScreenCover(isPresented: $showWindDown) {
             WindDownView(bleManager: bleManager) { showWindDown = false }

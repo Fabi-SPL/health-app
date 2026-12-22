@@ -9,6 +9,10 @@ import UIKit
 import MetricKit
 import MachO
 
+extension Notification.Name {
+    static let whoopDoubleTapReceived = Notification.Name("whoopDoubleTapReceived")
+}
+
 enum ConnectionState: String {
     case disconnected = "Disconnected"
     case scanning     = "Scanning..."
@@ -370,6 +374,29 @@ class BLEManager: NSObject, ObservableObject {
     /// every item here — this is what makes the alarm actually stoppable
     /// instead of running its fixed ~80s script no matter what.
     private var wakeRampWorkItems: [DispatchWorkItem] = []
+    private var stopHapticWorkItems: [DispatchWorkItem] = []
+
+    static let lastImAwakeAtKey = "lucid_last_im_awake_at"
+    static let lastSmartWakeArmedAtKey = "lucid_last_smart_wake_armed_at"
+    static let napWakeHapticEnabledKey = "lucid_nap_haptic_enabled"
+
+    private var lastImAwakeAt: Date? {
+        let t = UserDefaults.standard.double(forKey: Self.lastImAwakeAtKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    private var lastSmartWakeArmedAt: Date? {
+        let t = UserDefaults.standard.double(forKey: Self.lastSmartWakeArmedAtKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    private func recordImAwakeTap(_ at: Date = Date()) {
+        UserDefaults.standard.set(at.timeIntervalSince1970, forKey: Self.lastImAwakeAtKey)
+    }
+
+    private func recordSmartWakeArmed(_ at: Date = Date()) {
+        UserDefaults.standard.set(at.timeIntervalSince1970, forKey: Self.lastSmartWakeArmedAtKey)
+    }
 
     /// Wall-clock of the last wake-ramp START. Distinct from lastActuatorFireAt
     /// (an 8-min DEDUP window, deliberately long so two code paths can't stack a
@@ -504,15 +531,16 @@ class BLEManager: NSObject, ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var silentAudioActive = false
 
-    // MARK: - Double-Tap State (General Event Marker)
+    // MARK: - Double-Tap State (Raw Event Hook; Quick-Tag Logging Disabled)
     @Published var lastDoubleTap: Date?
     @Published var doubleTapMessage: String = ""
-    @Published var showDoubleTapSheet: Bool = false  // Triggers quick-action picker in UI
+    @Published var showDoubleTapSheet: Bool = false
+    var onRawDoubleTap: ((Date, UInt32, Data) -> Void)? = nil
     private var doubleTapDebounce: Date = .distantPast
-    private var pendingTapTimestamp: Date?       // Tap time for logging context
-    private var lastFavoriteAutoLog: Date = .distantPast  // zero-tap favorite escalation window
-    private var lastAutoDetectedActivity: Date = .distantPast  // When auto-detect last fired
-    private var autoDetectStartTime: Date?  // When current auto-detected activity began
+    private var pendingTapTimestamp: Date?
+    private var lastFavoriteAutoLog: Date = .distantPast
+    private var lastAutoDetectedActivity: Date = .distantPast
+    private var autoDetectStartTime: Date?
 
     // MARK: - Background Keepalive Watchdog
     private var lastDataReceived: Date = Date()
@@ -585,6 +613,7 @@ class BLEManager: NSObject, ObservableObject {
 
         // Wire activity detector
         activityDetector.bleManager = self
+        purgeQuickTagNotifications()
 
         // Cold-start baseline fetch — pull last-known scores from Supabase BEFORE
         // the strap connects so the dashboard + lock screen widgets aren't empty
@@ -651,23 +680,23 @@ class BLEManager: NSObject, ObservableObject {
         healthEngine.onSmartAlarmTrigger { [weak self] stage in
             guard let self = self else { return }
             self.log("SMART ALARM! Stage: \(stage.rawValue) — progressive ramp")
-            // v154 reconciliation: when a server smart-wake session owns tonight,
-            // the SERVER is the primary trigger (it enforces the hard sleep-need
-            // floor + never-in-deep rule the local detector doesn't know). Defer;
-            // the scheduleFallbackAlarm net stays as the ultimate safety.
+            if ImAwakeSuppressionGate.shouldSuppressSmartWake(
+                now: Date(), lastImAwakeAt: self.lastImAwakeAt, lastSmartWakeArmedAt: self.lastSmartWakeArmedAt
+            ) {
+                self.evt("alarm_skip", "reason=im-awake-confirmed stage=\(stage.rawValue)")
+                self.cancelFallbackAlarm()
+                return
+            }
             if self.smartWakeArmed {
                 self.evt("smart_alarm_defer", "reason=v154_armed stage=\(stage.rawValue)")
                 return
             }
-            // Idempotency: skip if any wake actuator already fired in the window
-            // (guards the overlap right after a v154 fire, even once armed clears).
             if self.recentlyActuated() {
                 self.evt("alarm_skip", "reason=recent-actuation stage=\(stage.rawValue)")
                 return
             }
             self.markActuatorFired(sessionId: nil)
-            // Strap-buzz + progressive haptic ramp (the tuned wake mechanism).
-            self.fireWakeHapticRamp(reasonLabel: "stage=\(stage.rawValue)")
+            self.fireWakeHapticRamp(reasonLabel: "stage=\(stage.rawValue)", hapticReason: .smartAlarm)
             // Cancel the fallback alarm — smart alarm fired, no need for safety net notification
             self.cancelFallbackAlarm()
             // Also send iOS notification so it shows on lock screen
@@ -714,14 +743,8 @@ class BLEManager: NSObject, ObservableObject {
             self?.cancelFallbackAlarm()
         }
 
-        // Pre-alarm micro-ping callback — single gentle pulse 20-25 min before window.
-        // Briefly arouses user → re-enter N1/N2 → guarantees clean light-sleep detection
-        // window at the real wake time. Sundelin 2024 snooze mechanism.
         healthEngine.onPreAlarmMicroPing { [weak self] in
-            guard let self = self else { return }
-            self.log("PRE-ALARM MICRO-PING — single gentle pulse to seed N1 transition")
-            self.sendHapticRaw(0)
-            self.bleQueue.asyncAfter(deadline: .now() + 0.5) { self.forceStopHaptics() }
+            self?.writeStrapHaptic(patternId: 0, reason: .preAlarmMicroPing)
         }
 
         // Wake-up detection callback — notify Lucid for morning briefing
@@ -2444,10 +2467,14 @@ class BLEManager: NSObject, ObservableObject {
         return Date().addingTimeInterval(-86400)
     }
 
-    // MARK: - Haptics
+    // MARK: - Haptics (Default-Deny Central Gate)
 
     @Published var availablePatterns: [UInt8] = []
     @Published var lastHapticResult: String = ""
+
+    static var napWakeHapticEnabled: Bool {
+        UserDefaults.standard.object(forKey: napWakeHapticEnabledKey) as? Bool ?? true
+    }
 
     func listHapticPatterns() {
         guard let p = peripheral, let c = cmdToStrap else {
@@ -2460,15 +2487,24 @@ class BLEManager: NSObject, ObservableObject {
 
     private var hapticStopTimer: DispatchWorkItem?
 
-    func runHapticPattern(_ patternId: UInt8) {
-        guard let p = peripheral, let c = cmdToStrap else {
-            log("Cannot run haptics — not connected")
-            return
+    @discardableResult
+    private func writeStrapHaptic(patternId: UInt8, reason: StrapHapticReason, caller: String = #function) -> Bool {
+        guard StrapHapticGate.decide(reason: reason, allowNapWake: Self.napWakeHapticEnabled) else {
+            log("HAPTIC BLOCKED: reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
+            evt("haptic_blocked", "reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
+            return false
         }
-        log("Running haptic pattern \(patternId) (CMD 79)...")
+        guard let p = peripheral, let c = cmdToStrap else {
+            log("Cannot run haptics — not connected (reason=\(reason.rawValue))")
+            return false
+        }
+        log("HAPTIC SENT: reason=\(reason.rawValue) pattern=\(patternId) (CMD 79)")
         p.writeValue(WhoopProtocol.runHapticsPacket(patternId: patternId), for: c, type: .withResponse)
+        return true
+    }
 
-        // Safety timeout: force-stop after 2 seconds via BLE queue (works even when backgrounded)
+    func runHapticPattern(_ patternId: UInt8, reason: StrapHapticReason = .debugTest, caller: String = #function) {
+        guard writeStrapHaptic(patternId: patternId, reason: reason, caller: caller) else { return }
         hapticStopTimer?.cancel()
         let stopWork = DispatchWorkItem { [weak self] in
             self?.log("Haptic safety timeout — force-stopping")
@@ -2482,34 +2518,32 @@ class BLEManager: NSObject, ObservableObject {
         forceStopHaptics()
     }
 
-    /// Send a haptic command WITHOUT the auto-stop timer (for multi-buzz sequences)
-    func sendHapticRaw(_ patternId: UInt8) {
-        guard let p = peripheral, let c = cmdToStrap else { return }
-        p.writeValue(WhoopProtocol.runHapticsPacket(patternId: patternId), for: c, type: .withResponse)
+    func sendHapticRaw(_ patternId: UInt8, reason: StrapHapticReason = .debugTest, caller: String = #function) {
+        _ = writeStrapHaptic(patternId: patternId, reason: reason, caller: caller)
     }
 
-    /// Aggressive stop: sends CMD 122 three times + tries pattern 0 as "silence" fallback
     internal func forceStopHaptics() {
+        hapticStopTimer?.cancel()
+        hapticStopTimer = nil
+        stopHapticWorkItems.forEach { $0.cancel() }
+        stopHapticWorkItems.removeAll()
         guard let p = peripheral, let c = cmdToStrap else {
             log("Cannot stop haptics — not connected")
             return
         }
-        log("Force-stopping haptics (CMD 122 x3)...")
-        // Send stop command 3 times with short delays
-        p.writeValue(WhoopProtocol.stopHapticsPacket(), for: c, type: .withResponse)
-        bleQueue.asyncAfter(deadline: .now() + 0.1) {
-            p.writeValue(WhoopProtocol.stopHapticsPacket(), for: c, type: .withResponse)
-        }
-        bleQueue.asyncAfter(deadline: .now() + 0.2) {
-            p.writeValue(WhoopProtocol.stopHapticsPacket(), for: c, type: .withResponse)
-        }
-        // Also try sending pattern 0 with 0x00 data as "off" signal
-        bleQueue.asyncAfter(deadline: .now() + 0.3) {
-            p.writeValue(WhoopProtocol.runHapticsPacket(patternId: 0), for: c, type: .withResponse)
-        }
-        // One more stop after the pattern-0 attempt
-        bleQueue.asyncAfter(deadline: .now() + 0.5) {
-            p.writeValue(WhoopProtocol.stopHapticsPacket(), for: c, type: .withResponse)
+        log("Force-stopping haptics (CMD 122 x3, zero CMD 79)...")
+        let packets = WhoopProtocol.stopHapticsBurstPackets()
+        for (idx, pkt) in packets.enumerated() {
+            if idx == 0 {
+                p.writeValue(pkt, for: c, type: .withResponse)
+            } else {
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, let p2 = self.peripheral, let c2 = self.cmdToStrap else { return }
+                    p2.writeValue(pkt, for: c2, type: .withResponse)
+                }
+                stopHapticWorkItems.append(item)
+                bleQueue.asyncAfter(deadline: .now() + Double(idx) * 0.1, execute: item)
+            }
         }
     }
 
@@ -3595,7 +3629,6 @@ extension BLEManager: CBPeripheralDelegate {
             115,  // START_DEVICE_CONFIG_KEY_EXCHANGE — may unlock privileged mode
             14,   // TOGGLE_GENERIC_HR_PROFILE — BLE HR profile toggle
             16,   // TOGGLE_R7_DATA_COLLECTION — unknown data toggle
-            66,   // SET_ALARM_TIME — exercise strap clock
             96,   // ENTER_HIGH_FREQ_SYNC — may unlock faster data
             97,   // EXIT_HIGH_FREQ_SYNC
             140,  // SET_ADVERTISING_NAME — confirmed working
@@ -4007,7 +4040,7 @@ extension BLEManager: CBPeripheralDelegate {
             eventName = "HR_STREAM_OFF"
         case WhoopEvent.doubleTap.rawValue:
             eventName = "DOUBLE_TAP"
-            handleDoubleTap()
+            handleDoubleTap(packet)
 
         // v66 — newly captured events, all pushed to whoop_events
         case WhoopEvent.strapCondition.rawValue:
@@ -4035,6 +4068,9 @@ extension BLEManager: CBPeripheralDelegate {
         case WhoopEvent.hapticsFired.rawValue:
             eventName = "HAPTICS_FIRED"
             supabase.pushWhoopEvent(type: "haptic_fired", rawBytes: packet.data)
+        case WhoopEvent.hapticsTerminated.rawValue:
+            eventName = "HAPTICS_TERMINATED"
+            supabase.pushWhoopEvent(type: "haptics_terminated", rawBytes: packet.data)
         case WhoopEvent.extendedBattery.rawValue:
             eventName = "EXTENDED_BATTERY"
             let parsed = WhoopProtocol.parseExtendedBattery(packet.data)
@@ -4128,125 +4164,58 @@ extension BLEManager: CBPeripheralDelegate {
         return true
     }
 
-    // MARK: - Double Tap Handler
+    // MARK: - Double Tap Handler (Raw Event Passthrough Only)
 
-    private func handleDoubleTap() {
-        // v115 — ignore double-tap events that arrive during a history backfill.
-        // The strap replays its buffered event log (including OLD double-taps) while
-        // dumping history; those replayed taps must not pop the live "What happened?"
-        // sheet or fire a notification. Only genuine live taps count.
-        guard !isDownloadingHistory else {
+    private func handleDoubleTap(_ packet: WhoopPacket) {
+        let now = Date()
+        switch DoubleTapRouter.route(
+            isDownloadingHistory: isDownloadingHistory,
+            isAlarmRinging: isAlarmRinging,
+            rawData: packet.data,
+            now: now
+        ) {
+        case .dropHistoryReplay:
             log("Double tap ignored — history sync in progress (replayed event)")
             return
-        }
-        let now = Date()
-
-        // While the alarm is ringing, a double tap means "shut up" and nothing
-        // else. Deliberately checked BEFORE both guards below: being woken by a
-        // vibrating strap spikes HR straight past the 110bpm exercise gate, and
-        // a frustrated second tap 3s after the first trips the 8s debounce - so
-        // the two guards would swallow exactly the taps that matter most.
-        if isAlarmRinging {
+        case .silenceRingingAlarm:
             stopAlarm(reason: "double_tap")
             doubleTapDebounce = now
-            // No ack buzz. The single thing he does not want from a strap he
-            // just silenced is one more vibration.
-            sendQuickTagNotification(
-                title: "Alarm off",
-                body: "Double tap heard. Back to sleep or up - your call."
+            return
+        case .emitRawOnly(let strapUnix):
+            let tapDate = Date(timeIntervalSince1970: TimeInterval(strapUnix))
+            log("RAW DOUBLE_TAP received (strap_unix=\(strapUnix), logging/haptic/notification disabled)")
+            supabase.pushWhoopEvent(
+                type: "double_tap",
+                data: ["strap_unix": Int(strapUnix), "hr": heartRate, "is_worn": isWorn],
+                rawBytes: packet.data
             )
-            return
-        }
-
-        // Debounce: 8 seconds between valid taps (reduces false positives from jumps/clapping)
-        guard now.timeIntervalSince(doubleTapDebounce) > 8.0 else {
-            log("Double tap ignored — debounce (< 8s since last)")
-            return
-        }
-        // Ignore during active exercise (HR > 110bpm = high false-positive zone from impact)
-        if heartRate > 110 {
-            log("Double tap ignored — HR \(heartRate)bpm (exercise mode, likely false positive)")
-            return
-        }
-        doubleTapDebounce = now
-
-        // ACK buzz — short confirmation vibration (use runHapticPattern for auto-stop safety)
-        runHapticPattern(0)
-
-        log("DOUBLE TAP detected")
-        pendingTapTimestamp = now
-
-        // Double-tap NEVER auto-logs. It captures the moment, arms the quick-select
-        // sheet, and fires a notification — tap the notification (or open Lucid) to
-        // pick what happened. Removed the old "zero-tap auto-log your #1 item"
-        // behavior: it logged an espresso on every single tap. (Fabi, Jun 2026)
-        DispatchQueue.main.async {
-            self.lastDoubleTap = now
-            self.doubleTapMessage = "What happened?"
-            self.showDoubleTapSheet = true
-            self.sendQuickTagNotification(
-                title: "Double tap captured",
-                body: "Open Keled Health to tag what just happened."
-            )
-        }
-    }
-
-    /// Called from the UI when user picks a quick-action from the double-tap sheet
-    func logDoubleTapEvent(type: String, category: String = "marker", displayName: String? = nil) {
-        let tapTime = pendingTapTimestamp ?? Date()
-        pendingTapTimestamp = nil
-
-        log("DOUBLE TAP → \(type)")
-        DispatchQueue.main.async {
-            self.doubleTapMessage = "\(type) logged"
-            self.showDoubleTapSheet = false
-        }
-
-        sendQuickTagNotification(
-            title: "Tagged",
-            body: "\(activityName(type)) saved to your timeline."
-        )
-
-        let currentHR = heartRate
-        let avgHR = healthEngine.recentHRForUI.isEmpty ? 70.0 :
-            healthEngine.recentHRForUI.suffix(10).reduce(0, +) / Double(min(healthEngine.recentHRForUI.count, 10))
-        let hrVariability = healthEngine.currentRMSSD
-
-        supabase.pushActivity(
-            type: type,
-            source: "tap",
-            startedAt: tapTime,
-            hrAvg: Int(avgHR),
-            hrPeak: currentHR,
-            hrvAvg: hrVariability,
-            notes: "Double-tap event: \(type)",
-            category: category
-        )
-
-        // Mirror intake events into food_entries so they appear in the Food tab.
-        // Per Fabi: 'I logged my espresso and it didn't appear in the meals thingy'
-        // — that's because intake was only going to activities. Now both.
-        if category == "intake" {
-            // Use the friendly chip label ("Espresso") not the type ("Caffeine")
-            // so the Food tab shows what was actually logged.
-            let foodName = (displayName?.isEmpty == false) ? displayName! : activityName(type)
-            Task { await self.mirrorIntakeToFoodEntries(name: foodName, at: tapTime, type: type) }
-        }
-
-        // EXPERIMENTAL biostate: a mood tag IS a ground-truth arousal label, so feed
-        // it to the arousal detector as a correction. The server learn-guard ignores
-        // noisy/artifact windows, so awake-motion taps log but won't poison baselines.
-        if category == "mood", let label = Self.arousalLabel(for: type) {
-            let note = "mood tag: \(displayName ?? type)"
-            Task {
-                await ExperimentalFeaturesService.shared.logStateCorrection(
-                    detector: "arousal", correctedState: label.state, correctedValue: label.value, note: note)
+            let rawCopy = packet.data
+            let hrSnap = heartRate
+            let wornSnap = isWorn
+            DispatchQueue.main.async {
+                self.lastDoubleTap = tapDate
+                self.onRawDoubleTap?(tapDate, strapUnix, rawCopy)
+                NotificationCenter.default.post(
+                    name: .whoopDoubleTapReceived,
+                    object: self,
+                    userInfo: [
+                        "timestamp": tapDate,
+                        "strap_unix": Int(strapUnix),
+                        "raw_bytes": rawCopy,
+                        "hr": hrSnap,
+                        "is_worn": wornSnap
+                    ]
+                )
             }
         }
     }
 
-    /// Maps a Mood quick-tag type → an arousal ground-truth label (0-10, 5=baseline).
-    /// Used to train the EXPERIMENTAL arousal detector from double-tap mood logs.
+    func logDoubleTapEvent(type: String, category: String = "marker", displayName: String? = nil) {
+        pendingTapTimestamp = nil
+        log("Double-tap logging disabled — ignoring \(type)")
+        DispatchQueue.main.async { self.showDoubleTapSheet = false }
+    }
+
     static func arousalLabel(for type: String) -> (state: String, value: Double)? {
         switch type {
         case "stress_spike", "anxiety": return ("high_arousal", 8)
@@ -4257,55 +4226,10 @@ extension BLEManager: CBPeripheralDelegate {
         }
     }
 
-    /// Log a free-text custom event — Lucid auto-categorizes with emoji + type
     func logCustomEvent(note: String) {
-        let tapTime = pendingTapTimestamp ?? Date()
         pendingTapTimestamp = nil
-
-        let lower = note.lowercased()
-
-        // Smart local categorization from keywords
-        let (type, category, emoji) = inferEventType(from: lower)
-
-        log("CUSTOM EVENT → \(emoji) \(type): \(note)")
-        DispatchQueue.main.async {
-            self.doubleTapMessage = "\(emoji) \(note.prefix(30))"
-            self.showDoubleTapSheet = false
-        }
-
-        sendQuickTagNotification(
-            title: "Custom event saved",
-            body: "\(emoji) \(note)"
-        )
-
-        let currentHR = heartRate
-        let avgHR = healthEngine.recentHRForUI.isEmpty ? 70.0 :
-            healthEngine.recentHRForUI.suffix(10).reduce(0, +) / Double(min(healthEngine.recentHRForUI.count, 10))
-
-        supabase.pushActivity(
-            type: type,
-            source: "custom",
-            startedAt: tapTime,
-            hrAvg: Int(avgHR),
-            hrPeak: currentHR,
-            hrvAvg: healthEngine.currentRMSSD,
-            notes: note,
-            category: category,
-            metadata: [
-                "raw_note": note,
-                "inferred_emoji": emoji,
-                "inferred_type": type,
-                "hr_at_moment": currentHR,
-                "body_battery": healthEngine.bodyBattery,
-                "strain": healthEngine.strainScore,
-                "user_text": note
-            ]
-        )
-
-        // Mirror intake freeform events into food_entries (espresso, water, etc.)
-        if category == "intake" {
-            Task { await self.mirrorIntakeToFoodEntries(name: note, at: tapTime, type: type) }
-        }
+        log("Double-tap custom logging disabled — ignoring custom note")
+        DispatchQueue.main.async { self.showDoubleTapSheet = false }
     }
 
     /// Mirror intake events into food_entries so they show up in the Food tab.
@@ -5060,37 +4984,34 @@ extension BLEManager: CBPeripheralDelegate {
         stopAlarm(reason: reason)
     }
 
-    /// "I'm awake": the server reads manual_wake_up / alarm_stopped and closes the night, a set latest time included.
+    /// "I'm awake": closes the night without buzzing, blocks late wake nudges, and cancels pending server/local alarms.
     func imAwake() {
-        healthEngine.manualWakeUp()
+        recordImAwakeTap()
+        setSmartWakeArmed(false)
+        healthEngine.manualWakeUp(postStopNotification: false)
         stopAlarm(reason: "im_awake")
+        Task { [weak self] in
+            _ = await self?.supabase.cancelSmartWake()
+            await self?.refreshSmartWakeStatus()
+        }
     }
 
-    /// The progressive strap-buzz + haptic wake ramp — extracted verbatim from
-    /// the local smart-alarm callback so the v154 server path reuses the EXACT
-    /// same tuned mechanism (gentle → escalate → peak over ~80s, each escalation
-    /// gated on "already awake"). Runs on the BLE queue like the original.
-    func fireWakeHapticRamp(reasonLabel: String) {
-        // Log the wake EXECUTION — strap connectivity is the key unknown when an
-        // alarm "fires but doesn't wake him" (haptic can't reach a dropped strap).
+    func fireWakeHapticRamp(reasonLabel: String, hapticReason: StrapHapticReason = .smartAlarm) {
+        guard StrapHapticGate.decide(reason: hapticReason, allowNapWake: Self.napWakeHapticEnabled) else {
+            evt("haptic_blocked", "reason=\(hapticReason.rawValue) label=\(reasonLabel)")
+            return
+        }
         lastAlarmFireAt = Date()
         let canBuzz = self.peripheral != nil && self.cmdToStrap != nil
         self.evt("alarm_fired", "\(reasonLabel) canBuzz=\(canBuzz) hr=\(self.heartRate) batt=\(Int(self.battery))%")
-        // Each ESCALATION pulse first checks he hasn't already woken from an
-        // earlier pulse — no point buzzing harder at someone who's up. Only the
-        // gentle opener fires unconditionally (that's the wake itself).
         func escalateIfAsleep(_ pattern: UInt8) {
             if self.healthEngine.isLikelyAwakeNow {
                 self.evt("alarm_pulse_skip", "pattern=\(pattern) reason=already-awake hr=\(self.heartRate)")
                 self.forceStopHaptics(); return
             }
             self.evt("alarm_pulse", "pattern=\(pattern) canBuzz=\(self.peripheral != nil && self.cmdToStrap != nil)")
-            self.sendHapticRaw(pattern)
+            self.sendHapticRaw(pattern, reason: hapticReason)
         }
-        // Every scheduled step is now a cancellable DispatchWorkItem tracked in
-        // wakeRampWorkItems, so stopAlarm()/cancelWakeHapticRamp() can kill the
-        // WHOLE remaining ramp instantly instead of waiting for isLikelyAwakeNow
-        // to eventually flip true on its own.
         wakeRampWorkItems.forEach { $0.cancel() }
         wakeRampWorkItems.removeAll()
         func schedule(after seconds: Double, _ block: @escaping () -> Void) {
@@ -5098,21 +5019,16 @@ extension BLEManager: CBPeripheralDelegate {
             wakeRampWorkItems.append(item)
             self.bleQueue.asyncAfter(deadline: .now() + seconds, execute: item)
         }
-        // Gentle opening pulse (pattern 0)
-        self.sendHapticRaw(0)
+        self.sendHapticRaw(0, reason: hapticReason)
         schedule(after: 0.5) { self.forceStopHaptics() }
-        // Mid pulse (pattern 1) at +20s — stronger, still soft
         schedule(after: 20.0) { escalateIfAsleep(1) }
         schedule(after: 20.5) { self.forceStopHaptics() }
-        // Stronger pulse (pattern 2) at +45s
         schedule(after: 45.0) { escalateIfAsleep(2) }
         schedule(after: 45.5) { self.forceStopHaptics() }
-        // Final double-buzz at +75s if still asleep — escalation peak
         schedule(after: 75.0) { escalateIfAsleep(2) }
         schedule(after: 75.5) { self.forceStopHaptics() }
         schedule(after: 77.0) { escalateIfAsleep(2) }
         schedule(after: 77.5) { self.forceStopHaptics() }
-        // Backup stop — fires even if connection drops and reconnects
         schedule(after: 80.0) { self.forceStopHaptics() }
     }
 
@@ -5158,6 +5074,15 @@ extension BLEManager: CBPeripheralDelegate {
     /// wake fired in the last ~8 min it skips — so the server nudge, a 30s
     /// re-poll, and the local detector can never stack into a double buzz.
     func runSmartWakeActuator(sessionId: String?, reason: String) {
+        if ImAwakeSuppressionGate.shouldSuppressSmartWake(
+            now: Date(), lastImAwakeAt: lastImAwakeAt, lastSmartWakeArmedAt: lastSmartWakeArmedAt
+        ) {
+            evt("smart_wake_skip", "reason=im-awake-confirmed session=\(sessionId?.prefix(8) ?? "?")")
+            cancelFallbackAlarm()
+            cancelSmartWakeBackup()
+            setSmartWakeArmed(false)
+            return
+        }
         if recentlyActuated() {
             let ago = lastActuatorFireAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
             evt("smart_wake_skip", "reason=recent-fire ago=\(ago)s session=\(sessionId?.prefix(8) ?? "?")")
@@ -5166,8 +5091,7 @@ extension BLEManager: CBPeripheralDelegate {
         markActuatorFired(sessionId: sessionId)
         evt("smart_wake_fire", "reason=\(reason) session=\(sessionId?.prefix(8) ?? "?")")
 
-        // The real wake — buzz the strap on his wrist (a banner can't wake him).
-        fireWakeHapticRamp(reasonLabel: "smart_wake reason=\(reason)")
+        fireWakeHapticRamp(reasonLabel: "smart_wake reason=\(reason)", hapticReason: .smartAlarm)
         // Lock-screen critical ping — reuse the existing tuned buzz chain.
         scheduleAlarmBuzzChain(
             title: wakeTitle(),
@@ -5238,6 +5162,7 @@ extension BLEManager: CBPeripheralDelegate {
             return nil
         }
         setSmartWakeArmed(true)
+        recordSmartWakeArmed()
         DispatchQueue.main.async { self.smartWakePlan = plan }
         evt("smart_wake_armed", "target=\(plan.targetH)h floor=\(plan.safetyFloorH)h deadline=\(plan.latestWakeLabel ?? "none") belowFloor=\(plan.deadlineBelowFloor)")
         // Keep the ultimate safety net active for tonight (uses the user's own
@@ -5352,7 +5277,7 @@ extension BLEManager: CBPeripheralDelegate {
         markActuatorFired(sessionId: sessionId)
         isNapAlarmRinging = true
         evt("nap_wake_fire", "reason=\(reason) session=\(sessionId?.prefix(8) ?? "?")")
-        fireWakeHapticRamp(reasonLabel: "nap_wake reason=\(reason)")
+        fireWakeHapticRamp(reasonLabel: "nap_wake reason=\(reason)", hapticReason: .napWake)
         scheduleAlarmBuzzChain(
             title: "Nap complete",
             body: reason == "nap_n3_precursor"
@@ -5571,27 +5496,15 @@ extension BLEManager: CBPeripheralDelegate {
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 
-    private func sendQuickTagNotification(title: String, body: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        content.categoryIdentifier = "LUCID_QUICK_TAG"
-        content.threadIdentifier = "lucid.quicktag"
-        if #available(iOS 15.0, *) {
-            content.interruptionLevel = .active
+    private func purgeQuickTagNotifications() {
+        let center = UNUserNotificationCenter.current()
+        center.getPendingNotificationRequests { reqs in
+            let ids = reqs.filter { $0.identifier.hasPrefix("lucid-quicktag-") || $0.content.categoryIdentifier == "LUCID_QUICK_TAG" }.map(\.identifier)
+            if !ids.isEmpty { center.removePendingNotificationRequests(withIdentifiers: ids) }
         }
-
-        let request = UNNotificationRequest(
-            identifier: "lucid-quicktag-\(UUID().uuidString)",
-            content: content,
-            trigger: nil
-        )
-
-        UNUserNotificationCenter.current().add(request) { [weak self] error in
-            if let error {
-                self?.log("Quick-tag notification failed: \(error.localizedDescription)")
-            }
+        center.getDeliveredNotifications { notifs in
+            let ids = notifs.filter { $0.request.identifier.hasPrefix("lucid-quicktag-") || $0.request.content.categoryIdentifier == "LUCID_QUICK_TAG" }.map { $0.request.identifier }
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
         }
     }
 

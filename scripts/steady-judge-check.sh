@@ -16,6 +16,23 @@ grep -q 'connectFailCount += 1' "$BLE" || { echo "FAIL BLEManager missing connec
 grep -q 'self.logPushBuffer.count > 2_000' "$BLE" || { echo "FAIL BLEManager missing logPushBuffer 2000-line cap"; exit 1; }
 echo "ok   static guard: no CBConnectPeripheralOptionEnableAutoReconnect + exponential backoff + 2k log cap"
 
+# Static regression guard on Whoop strap haptic gate & double-tap consumer shutdown
+RUN_HAPTIC_CALLS=$(grep -v '^[[:space:]]*//' "$BLE" | grep -c 'WhoopProtocol\.runHapticsPacket' || true)
+[ "$RUN_HAPTIC_CALLS" = "1" ] || { echo "FAIL expected exactly 1 WhoopProtocol.runHapticsPacket call in BLEManager (found $RUN_HAPTIC_CALLS)"; exit 1; }
+if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'sendQuickTagNotification'; then
+  echo "FAIL sendQuickTagNotification still present in BLEManager"
+  exit 1
+fi
+if grep -rn 'showDoubleTapSheet = true' ios/LucidHealth/LucidHealth/ | grep -v ':[0-9]*:[[:space:]]*//'; then
+  echo "FAIL showDoubleTapSheet = true still active"
+  exit 1
+fi
+if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'SET_ALARM_TIME'; then
+  echo "FAIL SET_ALARM_TIME (CMD 66) still in BLEManager sweep"
+  exit 1
+fi
+echo "ok   static guard: single haptic write gate + zero QuickTag sheet/notifications + no CMD 66 sweep"
+
 OUT=$(mktemp -d)
 {
   echo "import Foundation"
@@ -257,6 +274,38 @@ check("CMD 98 extended battery parses 3750 mV, ~46.3% SOC, 99% SoH",
 let evt63Charge = WhoopProtocol.parseExtendedBattery(hexData("00e958216bf8671c0001b64b1f417e0f01010900fc00f903300c000004020000421f000000"))
 check("Event 63 charging extended battery parses 3966 mV and positive charging current",
       evt63Charge.voltageMv == 3966 && (evt63Charge.currentMa ?? 0) > 150.0)
+
+// 8. StrapHapticGate, stopHapticsBurstPackets (no CMD 79), DoubleTapRouter, and ImAwakeSuppressionGate
+check("haptic gate allows smartAlarm", StrapHapticGate.decide(reason: .smartAlarm, allowNapWake: true) == true)
+check("haptic gate allows napWake when enabled and blocks when disabled",
+      StrapHapticGate.decide(reason: .napWake, allowNapWake: true) == true &&
+      StrapHapticGate.decide(reason: .napWake, allowNapWake: false) == false)
+let deniedReasons: [StrapHapticReason] = [.imAwake, .doubleTap, .preAlarmMicroPing, .workoutCoach, .lowBattery, .strainLimit, .reconnect, .debugTest]
+check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest",
+      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true) })
+
+let stopBurst = WhoopProtocol.stopHapticsBurstPackets()
+let parsedStops = stopBurst.compactMap { WhoopProtocol.parsePacket($0) }
+check("stopHapticsBurstPackets sends 3x CMD 122 and zero CMD 79 runHaptics packets",
+      parsedStops.count == 3 &&
+      parsedStops.allSatisfy { $0.cmd == WhoopCommand.stopHaptics.rawValue && $0.cmd != WhoopCommand.runHapticsPattern.rawValue })
+
+let rawTapBytes = hexData("001c4b2a6b70100000")
+check("double tap during history sync is dropped so flash backfill never replays late",
+      DoubleTapRouter.route(isDownloadingHistory: true, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .dropHistoryReplay)
+check("double tap during active ringing alarm silences alarm without emitting or buzzing",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, rawData: rawTapBytes, now: t0) == .silenceRingingAlarm)
+check("live double tap emits raw event with exact strap timestamp only",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+
+check("ImAwakeSuppressionGate allows smart alarm when no morning tap occurred",
+      !ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0, lastImAwakeAt: nil, lastSmartWakeArmedAt: nil))
+check("ImAwakeSuppressionGate blocks late server wake nudge 15s and 2h after I'm awake tap",
+      ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0.addingTimeInterval(15), lastImAwakeAt: t0, lastSmartWakeArmedAt: t0.addingTimeInterval(-28800)) &&
+      ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0.addingTimeInterval(7200), lastImAwakeAt: t0, lastSmartWakeArmedAt: nil))
+check("ImAwakeSuppressionGate re-allows smart alarm once next night is armed after tap or 6h window passes",
+      !ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0.addingTimeInterval(36000), lastImAwakeAt: t0, lastSmartWakeArmedAt: nil) &&
+      !ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0.addingTimeInterval(1800), lastImAwakeAt: t0, lastSmartWakeArmedAt: t0.addingTimeInterval(600)))
 
 exit(bad == 0 ? 0 : 1)
 SWIFT
