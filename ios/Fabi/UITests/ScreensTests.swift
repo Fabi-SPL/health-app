@@ -21,9 +21,12 @@ final class ScreensTests: XCTestCase {
         let f = app.textFields["code"]
         XCTAssertTrue(f.waitForExistence(timeout: 10), file: file, line: line)
         f.tap(); f.typeText(code + "\n")
-        if app.buttons["not-now"].waitForExistence(timeout: 8) { app.buttons["not-now"].tap() }
+        // a cold simulator took over ten seconds here: wait for whichever page comes, not for one of them
+        let ask = app.buttons["not-now"], end = Date().addingTimeInterval(40)
+        while Date() < end, !ask.exists, !app.buttons["heart"].exists, !app.buttons["new-code"].exists { Thread.sleep(forTimeInterval: 0.5) }
+        if ask.exists { ask.tap() }
     }
-    private func reads(_ id: String, _ text: String, _ wait: Double = 8, file: StaticString = #filePath, line: UInt = #line) {
+    private func reads(_ id: String, _ text: String, _ wait: Double = 15, file: StaticString = #filePath, line: UInt = #line) {
         let e = app.descendants(matching: .any).matching(identifier: id).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
         XCTAssertTrue(e.waitForExistence(timeout: wait), "\(id) does not say \(text)", file: file, line: line)
     }

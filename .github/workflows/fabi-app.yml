@@ -52,7 +52,15 @@ jobs:
     needs: seen
     if: needs.seen.outputs.green != 'yes'
     runs-on: ${{ vars.FABI_RUNNER || 'macos-26' }}
-    timeout-minutes: 120
+    timeout-minutes: 90
+    # three machines side by side, one simulator each. An Intel Mac chokes on two
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: tall, phone: Tall, type: iPhone-15, tests: "-skip-testing:FabiUITests/ScreensTests/testSampleDays" }
+          - { part: days, phone: Tall, type: iPhone-15, tests: "-only-testing:FabiUITests/ScreensTests/testSampleDays" }
+          - { part: small, phone: Small, type: iPhone-SE-3rd-generation, tests: "-only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay" }
     steps:
       - uses: actions/checkout@v4
       - name: Latest Xcode
@@ -77,53 +85,41 @@ jobs:
             CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ARCHS=$(uname -m) ONLY_ACTIVE_ARCH=NO > /tmp/build.log 2>&1 || { grep -E "error:" /tmp/build.log | sort -u | head -60; tail -5 /tmp/build.log; exit 1; }
           grep -E "ios/Fabi/.*warning:" /tmp/build.log | sort -u | head -20 || true
           echo compiled
-      - name: Phones
+      - name: Phone
         timeout-minutes: 3
         run: |
-          xcrun simctl list runtimes
           RT=$(xcrun simctl list runtimes -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=process.arch==="x64"?"x86_64":"arm64";console.log(JSON.parse(s).runtimes.filter(r=>r.isAvailable&&r.platform==="iOS"&&(!r.supportedArchitectures||r.supportedArchitectures.includes(a))).sort((a,b)=>a.version.localeCompare(b.version,undefined,{numeric:true})).at(-1).identifier)})')
           echo "runtime $RT on $(uname -m), $(sysctl -n hw.ncpu) cores"
-          echo "TALL=$(xcrun simctl create Tall com.apple.CoreSimulator.SimDeviceType.iPhone-15 "$RT")" >> "$GITHUB_ENV"
-          echo "SMALL=$(xcrun simctl create Small com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation "$RT")" >> "$GITHUB_ENV"
+          echo "ID=$(xcrun simctl create ${{ matrix.phone }} com.apple.CoreSimulator.SimDeviceType.${{ matrix.type }} "$RT")" >> "$GITHUB_ENV"
           (nohup node partner/stand.mjs 7430 > /tmp/stand.log 2>&1 &); sleep 2; curl -fsS http://127.0.0.1:7430/up
           mkdir -p /tmp/shots
-          # one at a time, an Intel Mac chokes on two
-          printf '%s\n' 'xcrun simctl boot $1; perl -e "alarm 780; exec @ARGV" xcrun simctl bootstatus $1 | tail -4; xcrun simctl status_bar $1 override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3' > /tmp/wake.sh
       - name: Which tests
-        if: startsWith(github.ref, 'refs/heads/')
         # a line "only: testSampleTap testStopped" in the message of a branch commit runs just those on the tall phone
         run: |
-          O=$(git log -1 --format=%B | sed -n 's/^only: //p' | tr -cd 'A-Za-z0-9 ')
-          for T in $O; do A="$A -only-testing:FabiUITests/ScreensTests/$T"; done
-          echo "ONLY=$A" >> "$GITHUB_ENV"
-      - name: Tests, tall phone
+          A="${{ matrix.tests }}"; O=
+          case "$GITHUB_REF" in refs/heads/*) O=$(git log -1 --format=%B | sed -n 's/^only: //p' | tr -cd 'A-Za-z0-9 ') ;; esac
+          if [ -n "$O" ]; then A=; [ "${{ matrix.part }}" = tall ] && for T in $O; do A="$A -only-testing:FabiUITests/ScreensTests/$T"; done; [ -n "$A" ] || A=none; fi
+          echo "TESTS=$A" >> "$GITHUB_ENV"; echo "$A"
+      - name: Tests
+        if: ${{ env.TESTS != 'none' }}
         working-directory: ios/Fabi
         run: |
-          R=0; date; sh /tmp/wake.sh $TALL; date
-          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$TALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO $ONLY > /tmp/tall.log 2>&1 || R=$?
-          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tall.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
+          R=0; date; xcrun simctl boot $ID || true; perl -e "alarm 780; exec @ARGV" xcrun simctl bootstatus $ID | tail -4; date
+          xcrun simctl status_bar $ID override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 || true
+          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$ID" -derivedDataPath /tmp/dd -parallel-testing-enabled NO $TESTS > /tmp/tests.log 2>&1 || R=$?
+          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tests.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
           exit $R
       - name: A ping on the lock screen
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'tall' }}
         continue-on-error: true
         run: |
-          for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $TALL com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $TALL screenshot /tmp/shots/ping-$K.png; done
-          xcrun simctl shutdown $TALL || true
-      - name: Tests, small phone
-        if: ${{ !cancelled() && env.ONLY == '' }}
-        working-directory: ios/Fabi
-        run: |
-          R=0; xcrun simctl shutdown $SMALL 2>/dev/null || true; sh /tmp/wake.sh $SMALL; date
-          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$SMALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO \
-            -only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay > /tmp/small.log 2>&1 || R=$?
-          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/small.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -40
-          exit $R
+          for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $ID com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $ID screenshot /tmp/shots/ping-$K.png; done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
-        with: { name: shots, path: "/tmp/shots", retention-days: 3 }
+        with: { name: "shots-${{ matrix.part }}", path: "/tmp/shots", retention-days: 3 }
       - uses: actions/upload-artifact@v4
         if: failure()
-        with: { name: logs, path: "/tmp/*.log", retention-days: 3 }
+        with: { name: "logs-${{ matrix.part }}", path: "/tmp/*.log", retention-days: 3 }
 
   ship:
     needs: [seen, check]
