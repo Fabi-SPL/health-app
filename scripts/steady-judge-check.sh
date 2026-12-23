@@ -275,14 +275,89 @@ let evt63Charge = WhoopProtocol.parseExtendedBattery(hexData("00e958216bf8671c00
 check("Event 63 charging extended battery parses 3966 mV and positive charging current",
       evt63Charge.voltageMv == 3966 && (evt63Charge.currentMa ?? 0) > 150.0)
 
-// 8. StrapHapticGate, stopHapticsBurstPackets (no CMD 79), DoubleTapRouter, and ImAwakeSuppressionGate
+// 8. StrapHapticGate, PartnerTouchGate, stopHapticsBurstPackets (no CMD 79), DoubleTapRouter, and ImAwakeSuppressionGate
 check("haptic gate allows smartAlarm", StrapHapticGate.decide(reason: .smartAlarm, allowNapWake: true) == true)
 check("haptic gate allows napWake when enabled and blocks when disabled",
       StrapHapticGate.decide(reason: .napWake, allowNapWake: true) == true &&
       StrapHapticGate.decide(reason: .napWake, allowNapWake: false) == false)
+check("haptic gate denies partnerTouch by default and allows only behind explicit condition",
+      StrapHapticGate.decide(reason: .partnerTouch) == false &&
+      StrapHapticGate.decide(reason: .partnerTouch, allowNapWake: true, allowPartnerTouch: false) == false &&
+      StrapHapticGate.decide(reason: .partnerTouch, allowNapWake: true, allowPartnerTouch: true) == true)
 let deniedReasons: [StrapHapticReason] = [.imAwake, .doubleTap, .preAlarmMicroPing, .workoutCoach, .lowBattery, .strainLimit, .reconnect, .debugTest]
-check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest",
-      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true) })
+check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest even when partnerTouch allowed",
+      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true, allowPartnerTouch: true) })
+
+check("PartnerTouchGate allows fresh awake server decision with live worn pulse and no alarm/nap/workout",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0.addingTimeInterval(-1.2),
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-1.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .allowed)
+check("PartnerTouchGate fails closed on null/missing server decision (asleep, offline, timeout, RPC error)",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: nil, requestedAt: nil,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-1.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .missingServerDecision)
+check("PartnerTouchGate fails closed when decision ages past 5s (sleep onset or iOS suspension between fetch and write)",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0.addingTimeInterval(-5.5),
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-1.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .staleServerDecision)
+check("PartnerTouchGate fails closed on stale/missing pulse, off-wrist, BLE disconnect, history sync, alarm, nap, workout, and duplicate id",
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0.addingTimeInterval(-20.0), isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .missingOrStalePulse &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: false,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .strapOffWrist &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: false, hasWritableStrap: false, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .notStreaming &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: true,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .historySyncing &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: true, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .alarmRinging &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: true, isWorkoutActive: false, now: t0
+      ) == .napActive &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: [], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: true, now: t0
+      ) == .workoutActive &&
+      PartnerTouchGate.evaluateDelivery(
+          touchId: "11111111-1111-1111-1111-111111111111", requestedAt: t0,
+          alreadyDeliveredIds: ["11111111-1111-1111-1111-111111111111"], isStreaming: true, hasWritableStrap: true, isWorn: true,
+          heartRate: 74, lastPulseAt: t0, isDownloadingHistory: false,
+          isAlarmRinging: false, isNapActive: false, isWorkoutActive: false, now: t0
+      ) == .duplicateTouch)
 
 let stopBurst = WhoopProtocol.stopHapticsBurstPackets()
 let parsedStops = stopBurst.compactMap { WhoopProtocol.parsePacket($0) }
@@ -295,6 +370,11 @@ check("double tap during history sync is dropped so flash backfill never replays
       DoubleTapRouter.route(isDownloadingHistory: true, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .dropHistoryReplay)
 check("double tap during active ringing alarm silences alarm without emitting or buzzing",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, rawData: rawTapBytes, now: t0) == .silenceRingingAlarm)
+check("post-alarm bounce within 10s of silencing Smart Nap or wake alarm is dropped (cannot match <30m pre-nap heart)",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-3.5), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "post_alarm_bounce") &&
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-12.0), rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+check("strap vibration during partner touch motor window cannot self-trigger a false double-tap back",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, partnerMotorQuietUntil: t0.addingTimeInterval(0.6), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "partner_motor_active"))
 check("live double tap emits raw event with exact strap timestamp only",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
 
@@ -306,6 +386,73 @@ check("ImAwakeSuppressionGate blocks late server wake nudge 15s and 2h after I'm
 check("ImAwakeSuppressionGate re-allows smart alarm once next night is armed after tap or 6h window passes",
       !ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0.addingTimeInterval(36000), lastImAwakeAt: t0, lastSmartWakeArmedAt: nil) &&
       !ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0.addingTimeInterval(1800), lastImAwakeAt: t0, lastSmartWakeArmedAt: t0.addingTimeInterval(600)))
+
+// 9. DoubleTapOutbox durable offline persistence, FIFO ordering, 60m expiry, dedup, lost-reply attempt tracking, and HTTP classification
+let baseUnix = UInt32(t0.timeIntervalSince1970)
+let tapBytesA = hexData("0079f42b6bd8610000")
+let tapBytesB = hexData("00e6032c6be0600000")
+var outbox = DoubleTapOutbox()
+
+check("outbox persists strapUnix, hr, isWorn, rawHex, userId before send and survives disk round-trip", {
+    let ok2 = outbox.enqueue(userId: "u1", strapUnix: baseUnix - 20, hr: 91, isWorn: true, rawBytes: tapBytesB, now: t0)
+    let ok1 = outbox.enqueue(userId: "u1", strapUnix: baseUnix - 120, hr: 100, isWorn: true, rawBytes: tapBytesA, now: t0)
+    guard ok1, ok2, let encoded = try? JSONEncoder().encode(outbox),
+          var reloaded = try? JSONDecoder().decode(DoubleTapOutbox.self, from: encoded) else { return false }
+    let first = reloaded.peekOldest(now: t0, activeUserId: "u1")
+    return first?.strapUnix == baseUnix - 120 && first?.hr == 100 && first?.isWorn == true &&
+           first?.rawHex == "0079f42b6bd8610000" && first?.attempts == 0 && reloaded.pending.count == 2
+}())
+
+check("outbox drains oldest-first (FIFO by strapUnix) and rejects duplicate strapUnix both pending and post-delivery", {
+    let dupPending = outbox.enqueue(userId: "u1", strapUnix: baseUnix - 120, hr: 100, isWorn: true, rawBytes: tapBytesA, now: t0)
+    let attempted = outbox.recordAttemptStarted(strapUnix: baseUnix - 120)
+    guard !dupPending, attempted?.attempts == 1,
+          let encodedMidFlight = try? JSONEncoder().encode(outbox),
+          let crashedMidSend = try? JSONDecoder().decode(DoubleTapOutbox.self, from: encodedMidFlight),
+          crashedMidSend.pending.first?.attempts == 1 else { return false }
+    outbox.markDelivered(strapUnix: baseUnix - 120, now: t0)
+    let dupDelivered = outbox.enqueue(userId: "u1", strapUnix: baseUnix - 120, hr: 100, isWorn: true, rawBytes: tapBytesA, now: t0)
+    let second = outbox.peekOldest(now: t0, activeUserId: "u1")
+    outbox.markDelivered(strapUnix: baseUnix - 20, now: t0)
+    return !dupDelivered && second?.strapUnix == baseUnix - 20 && outbox.pending.isEmpty
+}())
+
+check("outbox keeps 59m-old tap, drops 61m-old tap, and drops corrupt future strap clock (>2m skew)", {
+    var edge = DoubleTapOutbox()
+    let ok59 = edge.enqueue(userId: "u1", strapUnix: baseUnix - 3540, hr: 84, isWorn: true, rawBytes: tapBytesA, now: t0)
+    let bad61 = edge.enqueue(userId: "u1", strapUnix: baseUnix - 3660, hr: 84, isWorn: true, rawBytes: tapBytesB, now: t0)
+    let badFuture = edge.enqueue(userId: "u1", strapUnix: baseUnix + 900, hr: 84, isWorn: true, rawBytes: tapBytesB, now: t0)
+    let liveAt59 = edge.peekOldest(now: t0, activeUserId: "u1")?.strapUnix == baseUnix - 3540
+    let expiredTwoMinLater = edge.peekOldest(now: t0.addingTimeInterval(121), activeUserId: "u1") == nil
+    return ok59 && !bad61 && !badFuture && liveAt59 && expiredTwoMinLater && edge.pending.isEmpty
+}())
+
+check("outbox HTTP status classifier separates 2xx/409 delivered, 401/403 reauth, 0/408/429/5xx retry, and permanent 4xx drop", {
+    var poison = DoubleTapOutbox()
+    _ = poison.enqueue(userId: "u1", strapUnix: baseUnix - 50, hr: 88, isWorn: true, rawBytes: tapBytesA, now: t0)
+    _ = poison.enqueue(userId: "u1", strapUnix: baseUnix - 10, hr: 92, isWorn: true, rawBytes: tapBytesB, now: t0)
+    poison.dropEntry(strapUnix: baseUnix - 50)
+    return DoubleTapOutbox.classifyHTTPStatus(201) == .delivered &&
+           DoubleTapOutbox.classifyHTTPStatus(409) == .delivered &&
+           DoubleTapOutbox.classifyHTTPStatus(401) == .reauthAndRetry &&
+           DoubleTapOutbox.classifyHTTPStatus(403) == .reauthAndRetry &&
+           DoubleTapOutbox.classifyHTTPStatus(0) == .retryLater &&
+           DoubleTapOutbox.classifyHTTPStatus(408) == .retryLater &&
+           DoubleTapOutbox.classifyHTTPStatus(429) == .retryLater &&
+           DoubleTapOutbox.classifyHTTPStatus(503) == .retryLater &&
+           DoubleTapOutbox.classifyHTTPStatus(422) == .dropPermanentFailure &&
+           poison.peekOldest(now: t0, activeUserId: "u1")?.strapUnix == baseUnix - 10
+}())
+
+check("outbox isolates userId across account changes, recovers corrupt disk bytes, and wipes cleanly on sign-out", {
+    var scoped = DoubleTapOutbox()
+    _ = scoped.enqueue(userId: "u1", strapUnix: baseUnix - 15, hr: 75, isWorn: true, rawBytes: tapBytesA, now: t0)
+    let wrongUserView = scoped.peekOldest(now: t0, activeUserId: "u2")
+    _ = scoped.enqueue(userId: "u2", strapUnix: baseUnix - 5, hr: 78, isWorn: true, rawBytes: tapBytesB, now: t0)
+    scoped.clearAll()
+    let corruptDecode = try? JSONDecoder().decode(DoubleTapOutbox.self, from: Data("not-json".utf8))
+    return wrongUserView == nil && scoped.pending.isEmpty && scoped.deliveredStrapUnix.isEmpty && corruptDecode == nil
+}())
 
 exit(bad == 0 ? 0 : 1)
 SWIFT

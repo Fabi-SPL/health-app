@@ -50,6 +50,16 @@ class BLEManager: NSObject, ObservableObject {
     @Published var strapStateOfHealthPct: Int?
     private var isNapAlarmRinging: Bool = false
     private var lastNapPollAt: Date = .distantPast
+    static let deliveredPartnerTouchIdsKey = "lucid_delivered_partner_touch_ids"
+    private var lastPartnerTouchPollAt: Date = .distantPast
+    private var partnerTouchPollInFlight: Bool = false
+    private var lastLivePulseAt: Date? = nil
+    private var lastLivePulseBpm: Int = 0
+    private var partnerMotorQuietUntil: Date = .distantPast
+    private var partnerTouchWorkItems: [DispatchWorkItem] = []
+    private lazy var deliveredPartnerTouchOrder: [String] = {
+        UserDefaults.standard.stringArray(forKey: Self.deliveredPartnerTouchIdsKey) ?? []
+    }()
     private var lastRoutineConsolePushAt: Date = .distantPast
 
     @UIGated var battery: Double = 0
@@ -2488,8 +2498,17 @@ class BLEManager: NSObject, ObservableObject {
     private var hapticStopTimer: DispatchWorkItem?
 
     @discardableResult
-    private func writeStrapHaptic(patternId: UInt8, reason: StrapHapticReason, caller: String = #function) -> Bool {
-        guard StrapHapticGate.decide(reason: reason, allowNapWake: Self.napWakeHapticEnabled) else {
+    private func writeStrapHaptic(
+        patternId: UInt8,
+        reason: StrapHapticReason,
+        allowPartnerTouch: Bool = false,
+        caller: String = #function
+    ) -> Bool {
+        guard StrapHapticGate.decide(
+            reason: reason,
+            allowNapWake: Self.napWakeHapticEnabled,
+            allowPartnerTouch: reason == .partnerTouch && allowPartnerTouch
+        ) else {
             log("HAPTIC BLOCKED: reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
             evt("haptic_blocked", "reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
             return false
@@ -3077,6 +3096,9 @@ extension BLEManager: CBCentralManagerDelegate {
 
         // v104 — drop any partially received frame. See didConnect.
         rxAssembly.removeAll()
+        lastLivePulseAt = nil
+        lastLivePulseBpm = 0
+        cancelPartnerTouchSequence(stopMotor: false)
 
         // v105 — one row per connection saying exactly which packet kinds arrived.
         // This is the measurement every IMU build since June has been missing.
@@ -4171,6 +4193,8 @@ extension BLEManager: CBPeripheralDelegate {
         switch DoubleTapRouter.route(
             isDownloadingHistory: isDownloadingHistory,
             isAlarmRinging: isAlarmRinging,
+            lastAlarmSilenceAt: doubleTapDebounce == .distantPast ? nil : doubleTapDebounce,
+            partnerMotorQuietUntil: partnerMotorQuietUntil == .distantPast ? nil : partnerMotorQuietUntil,
             rawData: packet.data,
             now: now
         ) {
@@ -4180,6 +4204,9 @@ extension BLEManager: CBPeripheralDelegate {
         case .silenceRingingAlarm:
             stopAlarm(reason: "double_tap")
             doubleTapDebounce = now
+            return
+        case .dropIgnoredTap(let ignoreReason):
+            log("Double tap ignored — \(ignoreReason)")
             return
         case .emitRawOnly(let strapUnix):
             let tapDate = Date(timeIntervalSince1970: TimeInterval(strapUnix))
@@ -4971,6 +4998,7 @@ extension BLEManager: CBPeripheralDelegate {
     /// turn every double tap for the rest of the morning into an alarm-stop and
     /// eat the quick-tag sheet.
     var isAlarmRinging: Bool {
+        if isNapAlarmRinging { return true }
         if !wakeRampWorkItems.isEmpty { return true }
         if let at = lastAlarmFireAt, Date().timeIntervalSince(at) < 300 { return true }
         return false
@@ -5001,6 +5029,7 @@ extension BLEManager: CBPeripheralDelegate {
             evt("haptic_blocked", "reason=\(hapticReason.rawValue) label=\(reasonLabel)")
             return
         }
+        cancelPartnerTouchSequence(stopMotor: false)
         lastAlarmFireAt = Date()
         let canBuzz = self.peripheral != nil && self.cmdToStrap != nil
         self.evt("alarm_fired", "\(reasonLabel) canBuzz=\(canBuzz) hr=\(self.heartRate) batt=\(Int(self.battery))%")
@@ -5053,6 +5082,8 @@ extension BLEManager: CBPeripheralDelegate {
         let wasNapAlarm = isNapAlarmRinging || napArmed
         lastAlarmFireAt = nil
         isNapAlarmRinging = false
+        doubleTapDebounce = Date()
+        cancelPartnerTouchSequence(stopMotor: false)
         cancelWakeHapticRamp()
         cancelAlarmBuzzChain(idPrefix: "lucid_nap_alarm")
         cancelNapHardCapBackup()
@@ -5249,6 +5280,7 @@ extension BLEManager: CBPeripheralDelegate {
 
     func stopSmartNap(reason: String = "stopped_by_you") async {
         isNapAlarmRinging = false
+        doubleTapDebounce = Date()
         cancelWakeHapticRamp()
         cancelAlarmBuzzChain(idPrefix: "lucid_nap_alarm")
         cancelNapHardCapBackup()
@@ -5315,6 +5347,127 @@ extension BLEManager: CBPeripheralDelegate {
         guard napArmed, Date().timeIntervalSince(lastNapPollAt) >= 20 else { return }
         lastNapPollAt = Date()
         Task { [weak self] in await self?.refreshNapStatus() }
+    }
+
+    private func evaluateLocalPartnerTouchGate(now: Date = Date()) -> PartnerTouchBlockReason {
+        let manualOrOptical = manualActivityType != nil || opticalModeActive
+        return PartnerTouchGate.evaluateLocalPreconditions(
+            isStreaming: connectionState == .streaming,
+            hasWritableStrap: peripheral != nil && cmdToStrap != nil,
+            isWorn: isWorn,
+            heartRate: lastLivePulseBpm,
+            lastPulseAt: lastLivePulseAt,
+            isDownloadingHistory: isDownloadingHistory || isHistorySyncing || historyUploadInFlight,
+            isAlarmRinging: isAlarmRinging || isNapAlarmRinging,
+            isNapActive: napArmed || activeNap != nil || isNapAlarmRinging,
+            isWorkoutActive: LiveWorkout.isOn || manualOrOptical,
+            now: now
+        )
+    }
+
+    private func cancelPartnerTouchSequence(stopMotor: Bool) {
+        partnerTouchWorkItems.forEach { $0.cancel() }
+        partnerTouchWorkItems.removeAll()
+        partnerMotorQuietUntil = .distantPast
+        if stopMotor { forceStopHaptics() }
+    }
+
+    private func recordDeliveredPartnerTouch(_ id: String) {
+        if !deliveredPartnerTouchOrder.contains(id) {
+            deliveredPartnerTouchOrder.append(id)
+            if deliveredPartnerTouchOrder.count > 64 {
+                deliveredPartnerTouchOrder.removeFirst(deliveredPartnerTouchOrder.count - 64)
+            }
+            UserDefaults.standard.set(deliveredPartnerTouchOrder, forKey: Self.deliveredPartnerTouchIdsKey)
+        }
+    }
+
+    private func acknowledgePartnerTouchDelivered(id: String) async {
+        let delays: [UInt64] = [0, 2_000_000_000, 6_000_000_000]
+        for d in delays {
+            if d > 0 { try? await Task.sleep(nanoseconds: d) }
+            if await supabase.markPartnerTouchDelivered(id: id) { return }
+        }
+    }
+
+    private func pollPartnerTouchIfNeeded() {
+        supabase.flushPendingDoubleTapsIfNeeded()
+        let now = Date()
+        guard !partnerTouchPollInFlight,
+              now.timeIntervalSince(lastPartnerTouchPollAt) >= 6.0,
+              evaluateLocalPartnerTouchGate(now: now) == .allowed else { return }
+        lastPartnerTouchPollAt = now
+        partnerTouchPollInFlight = true
+        Task { [weak self] in
+            let next = await self?.supabase.fetchPartnerNextTouch()
+            self?.bleQueue.async { [weak self] in
+                guard let self else { return }
+                self.partnerTouchPollInFlight = false
+                guard let touch = next else { return }
+                self.deliverPartnerTouchIfEligible(touch)
+            }
+        }
+    }
+
+    private func deliverPartnerTouchIfEligible(_ touch: SupabaseClient.PartnerNextTouch) {
+        let now = Date()
+        let manualOrOptical = manualActivityType != nil || opticalModeActive
+        let verdict = PartnerTouchGate.evaluateDelivery(
+            touchId: touch.id,
+            requestedAt: touch.requestedAt,
+            alreadyDeliveredIds: Set(deliveredPartnerTouchOrder),
+            isStreaming: connectionState == .streaming,
+            hasWritableStrap: peripheral != nil && cmdToStrap != nil,
+            isWorn: isWorn,
+            heartRate: lastLivePulseBpm,
+            lastPulseAt: lastLivePulseAt,
+            isDownloadingHistory: isDownloadingHistory || isHistorySyncing || historyUploadInFlight,
+            isAlarmRinging: isAlarmRinging || isNapAlarmRinging,
+            isNapActive: napArmed || activeNap != nil || isNapAlarmRinging,
+            isWorkoutActive: LiveWorkout.isOn || manualOrOptical,
+            now: now
+        )
+        if verdict == .duplicateTouch {
+            Task { [weak self] in await self?.acknowledgePartnerTouchDelivered(id: touch.id) }
+            return
+        }
+        guard verdict == .allowed else {
+            evt("partner_touch_suppressed", "reason=\(verdict.rawValue) kind=\(touch.kind.rawValue)")
+            return
+        }
+        let windows = touch.kind.pulseWindows
+        guard let first = windows.first else { return }
+        cancelPartnerTouchSequence(stopMotor: false)
+        partnerMotorQuietUntil = now.addingTimeInterval(touch.kind.selfMotorQuietSec)
+        guard writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true) else {
+            partnerMotorQuietUntil = .distantPast
+            return
+        }
+        recordDeliveredPartnerTouch(touch.id)
+        evt("partner_touch_buzzed", "kind=\(touch.kind.rawValue) id=\(touch.id.prefix(8))")
+        Task { [weak self] in await self?.acknowledgePartnerTouchDelivered(id: touch.id) }
+
+        func scheduleStep(after sec: Double, _ block: @escaping () -> Void) {
+            let item = DispatchWorkItem(block: block)
+            partnerTouchWorkItems.append(item)
+            bleQueue.asyncAfter(deadline: .now() + sec, execute: item)
+        }
+
+        scheduleStep(after: first.stop) { [weak self] in
+            self?.forceStopHaptics()
+        }
+        for w in windows.dropFirst() {
+            scheduleStep(after: w.start) { [weak self] in
+                guard let self, self.evaluateLocalPartnerTouchGate(now: Date()) == .allowed else {
+                    self?.cancelPartnerTouchSequence(stopMotor: true)
+                    return
+                }
+                _ = self.writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true)
+            }
+            scheduleStep(after: w.stop) { [weak self] in
+                self?.forceStopHaptics()
+            }
+        }
     }
 
     /// Independent hard-deadline backup for an armed night — one critical
@@ -5599,6 +5752,8 @@ extension BLEManager: CBPeripheralDelegate {
             guard let reading = WhoopProtocol.parseHRData(cmd: packet.cmd, data: packet.data) else { return }
 
             if reading.heartRate > 0 {
+                lastLivePulseAt = Date()
+                lastLivePulseBpm = Int(reading.heartRate)
                 StrapWatchdog.shared.fed()
                 DispatchQueue.main.async {
                     self.heartRate = Int(reading.heartRate)
@@ -5611,6 +5766,7 @@ extension BLEManager: CBPeripheralDelegate {
                 JogZoneCoach.shared.feed(Int(reading.heartRate))
                 GymRestCoach.shared.feed(Int(reading.heartRate))
                 pollActiveNapIfNeeded()
+                pollPartnerTouchIfNeeded()
                 sampleRSSI()
                 healthEngine.updateStrain(hr: Int(reading.heartRate))
                 healthEngine.updateBodyBattery(hr: Int(reading.heartRate))

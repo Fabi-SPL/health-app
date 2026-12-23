@@ -78,6 +78,7 @@ enum WhoopEvent: UInt8 {
 enum StrapHapticReason: String, CaseIterable {
     case smartAlarm        = "smart_alarm"
     case napWake           = "nap_wake"
+    case partnerTouch      = "partner_touch"
     case imAwake           = "im_awake"
     case doubleTap         = "double_tap"
     case preAlarmMicroPing = "pre_alarm_micro_ping"
@@ -89,26 +90,282 @@ enum StrapHapticReason: String, CaseIterable {
 }
 
 enum StrapHapticGate {
-    static func decide(reason: StrapHapticReason, allowNapWake: Bool = true) -> Bool {
+    static func decide(
+        reason: StrapHapticReason,
+        allowNapWake: Bool = true,
+        allowPartnerTouch: Bool = false
+    ) -> Bool {
         switch reason {
         case .smartAlarm: return true
         case .napWake:    return allowNapWake
+        case .partnerTouch: return allowPartnerTouch
         default:          return false
         }
+    }
+}
+
+enum PartnerTouchKind: String, CaseIterable, Equatable {
+    case long   = "long"
+    case double = "double"
+    case beat   = "beat"
+
+    var pulseWindows: [(start: Double, stop: Double)] {
+        switch self {
+        case .long:
+            return [(0.0, 1.15)]
+        case .double:
+            return [(0.0, 0.26), (0.48, 0.74)]
+        case .beat:
+            return [(0.0, 0.18), (0.30, 0.50), (1.02, 1.20), (1.32, 1.52)]
+        }
+    }
+
+    var selfMotorQuietSec: TimeInterval {
+        (pulseWindows.last?.stop ?? 1.2) + 0.75
+    }
+}
+
+enum PartnerTouchBlockReason: String, Equatable {
+    case allowed               = "allowed"
+    case notStreaming          = "not_streaming"
+    case strapOffWrist         = "strap_off_wrist"
+    case missingOrStalePulse   = "missing_or_stale_pulse"
+    case historySyncing        = "history_syncing"
+    case alarmRinging          = "alarm_ringing"
+    case napActive             = "nap_active"
+    case workoutActive         = "workout_active"
+    case missingServerDecision = "missing_server_decision"
+    case staleServerDecision   = "stale_server_decision"
+    case duplicateTouch        = "duplicate_touch"
+}
+
+enum PartnerTouchGate {
+    static let maxPulseAgeSec: TimeInterval = 15.0
+    static let maxDecisionAgeSec: TimeInterval = 5.0
+
+    static func evaluateLocalPreconditions(
+        isStreaming: Bool,
+        hasWritableStrap: Bool,
+        isWorn: Bool,
+        heartRate: Int,
+        lastPulseAt: Date?,
+        isDownloadingHistory: Bool,
+        isAlarmRinging: Bool,
+        isNapActive: Bool,
+        isWorkoutActive: Bool,
+        now: Date = Date()
+    ) -> PartnerTouchBlockReason {
+        guard isStreaming, hasWritableStrap else { return .notStreaming }
+        guard isWorn else { return .strapOffWrist }
+        guard heartRate >= 30, heartRate <= 220,
+              let pulseAt = lastPulseAt,
+              now.timeIntervalSince(pulseAt) >= -1.0,
+              now.timeIntervalSince(pulseAt) <= maxPulseAgeSec else {
+            return .missingOrStalePulse
+        }
+        if isDownloadingHistory { return .historySyncing }
+        if isAlarmRinging { return .alarmRinging }
+        if isNapActive { return .napActive }
+        if isWorkoutActive { return .workoutActive }
+        return .allowed
+    }
+
+    static func evaluateDelivery(
+        touchId: String?,
+        requestedAt: Date?,
+        alreadyDeliveredIds: Set<String>,
+        isStreaming: Bool,
+        hasWritableStrap: Bool,
+        isWorn: Bool,
+        heartRate: Int,
+        lastPulseAt: Date?,
+        isDownloadingHistory: Bool,
+        isAlarmRinging: Bool,
+        isNapActive: Bool,
+        isWorkoutActive: Bool,
+        now: Date = Date()
+    ) -> PartnerTouchBlockReason {
+        let local = evaluateLocalPreconditions(
+            isStreaming: isStreaming,
+            hasWritableStrap: hasWritableStrap,
+            isWorn: isWorn,
+            heartRate: heartRate,
+            lastPulseAt: lastPulseAt,
+            isDownloadingHistory: isDownloadingHistory,
+            isAlarmRinging: isAlarmRinging,
+            isNapActive: isNapActive,
+            isWorkoutActive: isWorkoutActive,
+            now: now
+        )
+        if local != .allowed { return local }
+        guard let id = touchId, !id.isEmpty, let decisionAt = requestedAt else {
+            return .missingServerDecision
+        }
+        let decisionAge = now.timeIntervalSince(decisionAt)
+        guard decisionAge >= -1.0, decisionAge <= maxDecisionAgeSec else {
+            return .staleServerDecision
+        }
+        if alreadyDeliveredIds.contains(id) {
+            return .duplicateTouch
+        }
+        return .allowed
     }
 }
 
 enum DoubleTapAction: Equatable {
     case dropHistoryReplay
     case silenceRingingAlarm
+    case dropIgnoredTap(reason: String)
     case emitRawOnly(strapUnix: UInt32)
 }
 
 enum DoubleTapRouter {
-    static func route(isDownloadingHistory: Bool, isAlarmRinging: Bool, rawData: Data, now: Date = Date()) -> DoubleTapAction {
+    static let postAlarmBounceSec: TimeInterval = 10.0
+
+    static func route(
+        isDownloadingHistory: Bool,
+        isAlarmRinging: Bool,
+        lastAlarmSilenceAt: Date? = nil,
+        partnerMotorQuietUntil: Date? = nil,
+        rawData: Data,
+        now: Date = Date()
+    ) -> DoubleTapAction {
         if isDownloadingHistory { return .dropHistoryReplay }
         if isAlarmRinging { return .silenceRingingAlarm }
+        if let silencedAt = lastAlarmSilenceAt,
+           now.timeIntervalSince(silencedAt) >= 0,
+           now.timeIntervalSince(silencedAt) < postAlarmBounceSec {
+            return .dropIgnoredTap(reason: "post_alarm_bounce")
+        }
+        if let quietUntil = partnerMotorQuietUntil, now < quietUntil {
+            return .dropIgnoredTap(reason: "partner_motor_active")
+        }
         return .emitRawOnly(strapUnix: WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now))
+    }
+}
+
+struct PendingDoubleTap: Codable, Equatable {
+    let userId: String
+    let strapUnix: UInt32
+    let hr: Int
+    let isWorn: Bool
+    let rawHex: String
+    let capturedAtUnix: TimeInterval
+    var attempts: Int
+}
+
+enum DoubleTapSendDisposition: Equatable {
+    case delivered
+    case reauthAndRetry
+    case retryLater
+    case dropPermanentFailure
+}
+
+struct DoubleTapOutbox: Codable, Equatable {
+    static let maxAgeSec: TimeInterval = 3600
+    static let maxFutureSkewSec: TimeInterval = 120
+    static let maxPending: Int = 64
+    static let maxDeliveredHistory: Int = 64
+
+    private(set) var pending: [PendingDoubleTap] = []
+    private(set) var deliveredStrapUnix: [UInt32] = []
+
+    static func isExpired(_ item: PendingDoubleTap, now: Date) -> Bool {
+        let nowUnix = now.timeIntervalSince1970
+        let strapAge = nowUnix - Double(item.strapUnix)
+        return strapAge > maxAgeSec
+            || strapAge < -maxFutureSkewSec
+            || (nowUnix - item.capturedAtUnix) > maxAgeSec
+    }
+
+    static func classifyHTTPStatus(_ statusCode: Int) -> DoubleTapSendDisposition {
+        if (200..<300).contains(statusCode) || statusCode == 409 { return .delivered }
+        if statusCode == 401 || statusCode == 403 { return .reauthAndRetry }
+        if statusCode == 0 || statusCode == 408 || statusCode == 429 || statusCode >= 500 { return .retryLater }
+        return .dropPermanentFailure
+    }
+
+    @discardableResult
+    mutating func pruneExpired(now: Date = Date(), activeUserId: String? = nil) -> Int {
+        let before = pending.count
+        pending.removeAll { item in
+            if Self.isExpired(item, now: now) { return true }
+            if let uid = activeUserId, !uid.isEmpty, !item.userId.isEmpty, item.userId != uid { return true }
+            return false
+        }
+        pending.sort {
+            if $0.strapUnix != $1.strapUnix { return $0.strapUnix < $1.strapUnix }
+            return $0.capturedAtUnix < $1.capturedAtUnix
+        }
+        return before - pending.count
+    }
+
+    @discardableResult
+    mutating func enqueue(
+        userId: String = "",
+        strapUnix: UInt32,
+        hr: Int,
+        isWorn: Bool,
+        rawBytes: Data?,
+        now: Date = Date()
+    ) -> Bool {
+        pruneExpired(now: now, activeUserId: userId.isEmpty ? nil : userId)
+        let hex = (rawBytes ?? Data()).map { String(format: "%02x", $0) }.joined()
+        let candidate = PendingDoubleTap(
+            userId: userId,
+            strapUnix: strapUnix,
+            hr: hr,
+            isWorn: isWorn,
+            rawHex: hex,
+            capturedAtUnix: now.timeIntervalSince1970,
+            attempts: 0
+        )
+        guard !Self.isExpired(candidate, now: now) else { return false }
+        guard !deliveredStrapUnix.contains(strapUnix),
+              !pending.contains(where: { $0.strapUnix == strapUnix }) else {
+            return false
+        }
+        pending.append(candidate)
+        pending.sort {
+            if $0.strapUnix != $1.strapUnix { return $0.strapUnix < $1.strapUnix }
+            return $0.capturedAtUnix < $1.capturedAtUnix
+        }
+        if pending.count > Self.maxPending {
+            pending.removeFirst(pending.count - Self.maxPending)
+        }
+        return true
+    }
+
+    mutating func peekOldest(now: Date = Date(), activeUserId: String? = nil) -> PendingDoubleTap? {
+        pruneExpired(now: now, activeUserId: activeUserId)
+        return pending.first
+    }
+
+    @discardableResult
+    mutating func recordAttemptStarted(strapUnix: UInt32) -> PendingDoubleTap? {
+        guard let idx = pending.firstIndex(where: { $0.strapUnix == strapUnix }) else { return nil }
+        pending[idx].attempts += 1
+        return pending[idx]
+    }
+
+    mutating func markDelivered(strapUnix: UInt32, now: Date = Date()) {
+        pending.removeAll { $0.strapUnix == strapUnix }
+        if !deliveredStrapUnix.contains(strapUnix) {
+            deliveredStrapUnix.append(strapUnix)
+            if deliveredStrapUnix.count > Self.maxDeliveredHistory {
+                deliveredStrapUnix.removeFirst(deliveredStrapUnix.count - Self.maxDeliveredHistory)
+            }
+        }
+        pruneExpired(now: now)
+    }
+
+    mutating func dropEntry(strapUnix: UInt32) {
+        pending.removeAll { $0.strapUnix == strapUnix }
+    }
+
+    mutating func clearAll() {
+        pending.removeAll()
+        deliveredStrapUnix.removeAll()
     }
 }
 
