@@ -55,7 +55,7 @@ final class AppModel {
         if key != nil { stage = .live }
         #if DEBUG
         let d = UserDefaults.standard
-        if d.bool(forKey: "fresh") { KeyBox.write(nil); key = nil; stage = .welcome }
+        if d.bool(forKey: "fresh") { KeyBox.write(nil); key = nil; stage = .welcome; Signer.clockOff = d.double(forKey: "wrongclock") }
         if let s = d.string(forKey: "sample") { startSample(s) }
         if let t = d.string(forKey: "tab") { tab = t == "sleep" ? .sleep : t == "day" ? .day : .now }
         if d.bool(forKey: "settings") { settingsOpen = true }

@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import XCTest
 @testable import Fabi
@@ -6,6 +7,18 @@ final class WordsTests: XCTestCase {
     private func at(_ s: String) -> Date { Door.parse(s)! }
     private let honolulu = TimeZone(identifier: "Pacific/Honolulu")!, delhi = TimeZone(identifier: "Asia/Kolkata")!, york = TimeZone(identifier: "America/New_York")!
 
+    // The door checks this in partner/sign.mjs. Here: the headers carry a real signature over exactly that text, and no two calls look the same.
+    func testEveryCallIsSigned() throws {
+        XCTAssertTrue(Signer.make())
+        func raw(_ s: String?) -> Data? { s.map { $0.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") }.flatMap { Data(base64Encoded: $0 + String(repeating: "=", count: (4 - $0.count % 4) % 4)) } }
+        let body = Data(#"{"kind":"long"}"#.utf8), h = try Signer.headers("POST", "/v1/touch", login: "abc", body: body), more = try Signer.headers("POST", "/v1/touch", login: "abc", body: body)
+        let pub = try P256.Signing.PublicKey(x963Representation: XCTUnwrap(raw(h["x-pub"]))), sig = try P256.Signing.ECDSASignature(derRepresentation: XCTUnwrap(raw(h["x-sig"])))
+        func text(_ path: String) throws -> Data { Data(Signer.text("POST", path, time: try XCTUnwrap(h["x-time"]), once: try XCTUnwrap(h["x-once"]), login: "abc", body: body).utf8) }
+        XCTAssertTrue(pub.isValidSignature(sig, for: try text("/v1/touch")))
+        XCTAssertFalse(pub.isValidSignature(sig, for: try text("/v1/now")))
+        XCTAssertEqual(h["x-pub"], more["x-pub"]); XCTAssertNotEqual(h["x-once"], more["x-once"])
+        XCTAssertEqual(Signer.text("GET", "/v1/now", time: "1", once: "2", login: "", body: Data()), "fabi1\nGET\n/v1/now\n1\n2\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
     func testDatesAsTheDatabaseWritesThem() {
         XCTAssertEqual(at("2026-01-10T08:00:00.123456+00:00").timeIntervalSince(at("2026-01-10T08:00:00Z")), 0.123456, accuracy: 0.0001)
         XCTAssertEqual(at("2026-01-10T09:00:00+01:00"), at("2026-01-10T08:00:00+00:00"))

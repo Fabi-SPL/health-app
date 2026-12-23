@@ -16,8 +16,8 @@ final class ScreensTests: XCTestCase {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
     }
-    private func signIn(_ code: String, file: StaticString = #filePath, line: UInt = #line) {
-        launch(["fresh": "YES"])
+    private func signIn(_ code: String, _ more: [String: String] = [:], file: StaticString = #filePath, line: UInt = #line) {
+        launch(["fresh": "YES"].merging(more) { $1 })
         let f = app.textFields["code"]
         XCTAssertTrue(f.waitForExistence(timeout: 10), file: file, line: line)
         f.tap(); f.typeText(code + "\n")
@@ -29,6 +29,13 @@ final class ScreensTests: XCTestCase {
     private func reads(_ id: String, _ text: String, _ wait: Double = 15, file: StaticString = #filePath, line: UInt = #line) {
         let e = app.descendants(matching: .any).matching(identifier: id).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
         XCTAssertTrue(e.waitForExistence(timeout: wait), "\(id) does not say \(text)", file: file, line: line)
+    }
+
+    // a phone whose clock is ten minutes off signs with the wrong time: the door says so and the app gets in all the same
+    func testWrongClock() {
+        signIn("GOODDAY001", ["wrongclock": "600"])
+        XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 15))
+        reads("line", "Up since"); shot("wrongclock-now")
     }
 
     // ---------- the sample days, every tab, top and bottom

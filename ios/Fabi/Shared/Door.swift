@@ -149,7 +149,9 @@ struct Door {
         return URLSession(configuration: c)
     }()
 
-    static func call<T: Decodable>(_ method: String, _ path: String, key: String? = nil, body: [String: Any]? = nil) async throws -> T {
+    private struct Clock: Decodable { var error: String; var at: Double }
+
+    static func call<T: Decodable>(_ method: String, _ path: String, key: String? = nil, body: [String: Any]? = nil, again: Bool = true) async throws -> T {
         guard let url = URL(string: address + "/v1/" + path) else { throw DoorError.down }
         var r = URLRequest(url: url)
         r.httpMethod = method
@@ -158,6 +160,7 @@ struct Door {
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
+        for (name, value) in try Signer.headers(method, url.path, login: key ?? "", body: r.httpBody ?? Data()) { r.setValue(value, forHTTPHeaderField: name) }
         let data: Data, answer: URLResponse
         do { (data, answer) = try await session.data(for: r) } catch let e as URLError {
             if e.code == .cancelled { throw CancellationError() }
@@ -166,7 +169,14 @@ struct Door {
         switch (answer as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200:
             do { return try decoder.decode(T.self, from: data) } catch { throw DoorError.down }
-        case 401: throw String(decoding: data, as: UTF8.self).contains("\"code\"") ? DoorError.wrongCode : DoorError.signedOut
+        case 401:
+            // her phone's clock is off: take the door's time and ask once more
+            if let c = try? JSONDecoder().decode(Clock.self, from: data), c.error == "clock" {
+                guard again else { throw DoorError.down }
+                Signer.clockOff = c.at / 1000 - Date().timeIntervalSince1970
+                return try await call(method, path, key: key, body: body, again: false)
+            }
+            throw String(decoding: data, as: UTF8.self).contains("\"code\"") ? DoorError.wrongCode : DoorError.signedOut
         case 403: throw DoorError.stopped
         case 429: throw DoorError.slowDown
         case 400, 413: throw DoorError.bad
@@ -176,7 +186,10 @@ struct Door {
 
     struct Key: Decodable { var key: String }
     struct Fine: Decodable { var ok: Bool }
-    static func signIn(_ code: String) async throws -> String { (try await call("POST", "sign-in", body: ["code": code]) as Key).key }
+    static func signIn(_ code: String) async throws -> String {
+        guard Signer.make() else { throw DoorError.down }
+        return (try await call("POST", "sign-in", body: ["code": code]) as Key).key
+    }
     static func now(_ key: String) async throws -> Now { try await call("GET", "now", key: key) }
     static func day(_ key: String) async throws -> Day { try await call("GET", "day", key: key) }
     static func pings(_ key: String, change: [String: Any]? = nil) async throws -> Pings { try await call(change == nil ? "GET" : "POST", "settings", key: key, body: change) }

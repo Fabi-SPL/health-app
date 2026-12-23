@@ -85,6 +85,14 @@ jobs:
             CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ARCHS=$(uname -m) ONLY_ACTIVE_ARCH=NO > /tmp/build.log 2>&1 || { grep -E "error:" /tmp/build.log | sort -u | head -60; tail -5 /tmp/build.log; exit 1; }
           grep -E "ios/Fabi/.*warning:" /tmp/build.log | sort -u | head -20 || true
           echo compiled
+      - name: Compile for a real iPhone
+        # the simulator has no security chip, so that code is only read here
+        if: ${{ matrix.part == 'small' }}
+        working-directory: ios/Fabi
+        run: |
+          xcodebuild build -project Fabi.xcodeproj -scheme Fabi -configuration Release -destination 'generic/platform=iOS' -derivedDataPath /tmp/dd-phone \
+            CODE_SIGNING_ALLOWED=NO > /tmp/phone.log 2>&1 || { grep -E "error:" /tmp/phone.log | sort -u | head -40; tail -5 /tmp/phone.log; exit 1; }
+          echo compiled for the phone; rm -rf /tmp/dd-phone
       - name: Phone
         timeout-minutes: 3
         run: |

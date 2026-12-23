@@ -28,7 +28,7 @@ const dayOf = p => {
   return copy(day(p.kind === 'gone' ? 'off' : 'good').day)
 }
 const answer = ({ p_key, p_what, p_args = {} }) => {
-  if (p_what === 'sign_in') { const kind = CODES[p_args.code]; if (!kind) return { error: 'code' }; const key = randomBytes(32).toString('hex'); phones.set(key, { kind, t0: Date.now(), pings: copy(S.pings) }); return { key } }
+  if (p_what === 'sign_in') { const kind = CODES[p_args.code]; if (!kind) return { error: 'code' }; const key = randomBytes(32).toString('hex'); phones.set(key + ':' + p_args.bind, { kind, t0: Date.now(), pings: copy(S.pings) }); return { key } }
   const p = phones.get(p_key), e = p && (Date.now() - p.t0) / 1000
   if (!p || (p.kind === 'out' && e > 25)) return { error: 'signed_out' }
   if (p.kind === 'stop' && e > 25) return { error: 'stopped' }
