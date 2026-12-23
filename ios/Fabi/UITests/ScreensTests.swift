@@ -121,7 +121,7 @@ final class ScreensTests: XCTestCase {
         app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-day")
     }
     func testTimesPrivate() {
-        signIn("HIDDEN0003"); reads("line", "Asleep"); XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Asleep since'")).firstMatch.exists); shot("times-now")
+        signIn("HIDDEN0003"); reads("line", "Asleep"); reads("ring-Sleep", "Asleep now", 10); XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Asleep since'")).firstMatch.exists); shot("times-now")
         app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "no-night").matching(NSPredicate(format: "label CONTAINS 'Asleep now'")).firstMatch.waitForExistence(timeout: 6)); shot("times-sleep")
         app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("times-day")
     }

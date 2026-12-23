@@ -94,7 +94,7 @@ struct NowView: View {
         let day = m.day, asleep = m.state == .asleep, on = m.state == .awake || asleep, n = asleep ? day?.live : day?.night
         let kept = "Private", none = m.state == .paused ? "Paused" : day == nil ? "One moment" : "No signal"
         return HStack(alignment: .top, spacing: 0) {
-            ring(.sleep, "Sleep", m.state == .paused ? nil : n?.asleepMin.map { $0 / Words.need(n) }, Look.purple, m.state == .paused ? nil : n?.asleepMin.map { Words.colon($0) }, m.state == .paused || day == nil ? none : m.off("sleep") ? kept : n?.asleepMin == nil ? (asleep ? "Just fell asleep" : "Not in yet") : asleep ? "So far" : Words.sleep(n))
+            ring(.sleep, "Sleep", m.state == .paused ? nil : n?.asleepMin.map { $0 / Words.need(n) }, Look.purple, m.state == .paused ? nil : n?.asleepMin.map { Words.colon($0) }, m.state == .paused || day == nil ? none : m.off("sleep") ? kept : n?.asleepMin == nil ? (asleep ? m.off("times") ? "Asleep now" : "Just fell asleep" : "Not in yet") : asleep ? "So far" : Words.sleep(n))
             ring(.day, "Energy", on ? day?.energy.map { $0 / 100 } : nil, Look.energy(day?.energy ?? 0, asleep: asleep), on ? day?.energy.map { "\(Int($0))" } : nil, on ? day?.energy.map { Words.energy($0, asleep: asleep) } ?? (day == nil ? none : m.off("energy") ? kept : "Not in yet") : none)
             ring(.day, "Strain", on ? day?.strain.map { $0.score / 21 } : nil, Look.orange, on ? day?.strain.map { String(format: "%.1f", $0.score) } : nil, on ? day?.strain.map { Words.strain($0.score, asleep: asleep) } ?? (day == nil ? none : m.off("strain") ? kept : "Not in yet") : none)
         }
