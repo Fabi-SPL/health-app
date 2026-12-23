@@ -29,7 +29,24 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  # a tag on a commit whose branch run was green goes straight to signing
+  seen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs: { green: "${{ steps.look.outputs.green }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - id: look
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          G=no
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ] && ! git log -1 --format=%B | grep -q '^only: '; then
+            N=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/fabi-app.yml/runs?head_sha=$GITHUB_SHA&status=success&event=push" -q '.workflow_runs|length'); [ "$N" -gt 0 ] && G=yes
+          fi
+          echo "green=$G" >> "$GITHUB_OUTPUT"; echo "checked before: $G"
   check:
+    needs: seen
+    if: needs.seen.outputs.green != 'yes'
     runs-on: ${{ vars.FABI_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     steps:
@@ -105,8 +122,8 @@ jobs:
         with: { name: logs, path: "/tmp/*.log", retention-days: 3 }
 
   ship:
-    needs: check
-    if: startsWith(github.ref, 'refs/tags/fabi-') || github.event_name == 'schedule' || inputs.ship
+    needs: [seen, check]
+    if: ${{ !cancelled() && needs.seen.result == 'success' && (needs.check.result == 'success' || needs.seen.outputs.green == 'yes') && (startsWith(github.ref, 'refs/tags/fabi-') || github.event_name == 'schedule' || inputs.ship) }}
     runs-on: ${{ vars.FABI_RUNNER || 'macos-26' }}
     timeout-minutes: 90
     env:
