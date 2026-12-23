@@ -1,7 +1,8 @@
 import SwiftUI
 
 struct Ring: View {
-    var share: Double?, color: Color, text: String, size: Double, font: Double
+    let share: Double?
+    let color: Color, text: String, size: Double, font: Double
     var body: some View {
         ZStack {
             Circle().inset(by: size * 0.0425 + size * 0.0175).stroke((share == nil ? Color(0x7B6E73) : color).opacity(0.2), lineWidth: size * 0.085)
