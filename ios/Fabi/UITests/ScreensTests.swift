@@ -117,5 +117,10 @@ final class ScreensTests: XCTestCase {
         signIn("HIDDEN0002"); reads("ring-Sleep", "7:29", 10); reads("ring-Strain", "Private"); app.swipeUp(); Thread.sleep(forTimeInterval: 0.8); shot("some-now")
         app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-day")
     }
+    func testTimesPrivate() {
+        signIn("HIDDEN0003"); reads("line", "Asleep"); XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Asleep since'")).firstMatch.exists); shot("times-now")
+        app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "no-night").matching(NSPredicate(format: "label CONTAINS 'Asleep now'")).firstMatch.waitForExistence(timeout: 6)); shot("times-sleep")
+        app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("times-day")
+    }
     func testPulseComingBack() { signIn("COMING0001"); reads("felt", "His pulse is coming back"); shot("coming-back") }
 }

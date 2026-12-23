@@ -56,13 +56,13 @@ struct SleepView: View {
                 Spacer()
                 if all > 0, n.awake != nil { Text("\(Int((min / all * 100).rounded()))% of the time asleep") }
             }.type(14, .regular, sub).row(18).padding(.top, 8)
-            if let p = n.parts, p.count > 1, !live || n.settled == true { stages(n, p, live, min) } else if !m.off("stages") {
+            if let p = n.parts, p.count > 1, !live || n.settled == true { stages(n, p, live, min) } else if !m.off("stages"), !(live && m.off("times")) {
                 Text(live ? "Stages come later in the night." : "No stages for this night.").type(15, .regular, sub).padding(.top, 26)
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                Text(live ? "Just fell asleep" : "No sleep counted yet").type(24, .bold)
-                Text(live ? "Numbers come in a few minutes." : "It comes a little after he gets up.").type(17, .regular, sub)
+                Text(live ? m.off("times") ? "Asleep now" : "Just fell asleep" : "No sleep counted yet").type(24, .bold)
+                Text(live ? m.off("times") ? "The hours come when he is up." : "Numbers come in a few minutes." : "It comes a little after he gets up.").type(17, .regular, sub)
             }.padding(.top, 26).accessibilityElement(children: .combine).accessibilityIdentifier("no-night")
         }
     }

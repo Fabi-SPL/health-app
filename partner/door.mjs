@@ -20,8 +20,16 @@ export const limiter = (n, ms, now = Date.now) => {
   return allow
 }
 
+// one name per person on the net: a home gets a whole /64 of v6 addresses
+export const netOf = a => {
+  const v4 = a.match(/^(?:::ffff:)?(\d+\.\d+\.\d+\.\d+)$/i); if (v4) return v4[1]
+  if (!a.includes(':')) return a
+  const [head, tail] = a.toLowerCase().split('%')[0].split('::'), h = head ? head.split(':') : [], t = tail ? tail.split(':') : []
+  return (tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t]).slice(0, 4).map(x => x.replace(/^0+(?=.)/, '')).join(':') + '::/64'
+}
+
 export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT, fetch: go = fetch, log = console.log, limits = {} } = {}) => {
-  const perIp = limiter(limits.ip ?? 240, 6e4), perKey = limiter(limits.key ?? 150, 6e4), signIn = limiter(limits.signIn ?? 8, 6e5), signInAll = limiter(limits.signInAll ?? 60, 6e5), wrong = limiter(limits.wrong ?? 20, 6e5), dead = new Map()
+  const perIp = limiter(limits.ip ?? 240, 6e4), perKey = limiter(limits.key ?? 150, 6e4), signIn = limiter(limits.signIn ?? 8, 6e5), signInAll = limiter(limits.signInAll ?? 2000, 6e5), wrong = limiter(limits.wrong ?? 20, 6e5), dead = new Map(), good = new Map(), busy = new Map(), most = limits.busy ?? 12
   const call = async (key, what, args) => {
     const r = await go(db + '/rest/v1/rpc/partner_call', { method: 'POST', headers: { apikey, authorization: 'Bearer ' + jwt, 'content-type': 'application/json' }, body: JSON.stringify({ p_key: key, p_what: what, p_args: args }), signal: AbortSignal.timeout(12000) })
     const t = await r.text(); let j = null; try { j = JSON.parse(t) } catch { /* not json: treated as down */ }
@@ -29,8 +37,8 @@ export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT,
     if (!r.ok || !j) throw new Error('db ' + r.status)
     return j
   }
-  return createServer((req, res) => {
-    const t0 = Date.now(), url = (req.url || '/').split('?')[0], fwd = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim(), ip = fwd || req.socket.remoteAddress || '?'
+  return createServer({ connectionsCheckingInterval: 1000, headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
+    const t0 = Date.now(), url = (req.url || '/').split('?')[0], fwd = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim(), ip = netOf(fwd || req.socket.remoteAddress || '?')
     const end = (s, body, type = 'application/json') => {
       if (res.headersSent) return
       const html = type.startsWith('text/html'), out = typeof body === 'string' ? body : JSON.stringify(body)
@@ -39,6 +47,9 @@ export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT,
       res.end(req.method === 'HEAD' ? undefined : out)
       if (s !== 200 || ROUTES[req.method + ' ' + url] !== 'now') log(`${req.method} ${ROUTES[req.method + ' ' + url] ? url : html ? url : '(other)'} ${s} ${Date.now() - t0}ms`)
     }
+    // one address cannot hold many requests open at once, so nobody can fill the door with slow ones
+    busy.set(ip, (busy.get(ip) || 0) + 1); res.on('close', () => { const n = busy.get(ip) - 1; if (n > 0) busy.set(ip, n); else busy.delete(ip) })
+    if (busy.get(ip) > most) { res.setHeader('connection', 'close'); return end(429, { error: 'slow_down' }) }
     if (!perIp(ip)) return end(429, { error: 'slow_down' })
     if (req.method === 'GET' && url === '/privacy') return end(200, privacy, 'text/html; charset=utf-8')
     if (req.method === 'GET' && url === '/hi') return end(200, invite.page, 'text/html; charset=utf-8')
@@ -48,7 +59,8 @@ export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT,
     const key = String(req.headers.authorization || '').replace(/^Bearer /, ''), id = createHash('sha256').update(key).digest('base64')
     if (what === 'sign_in') { if (!signIn(ip) || !signInAll('all')) return end(429, { error: 'slow_down' }) }
     else {
-      if (wrong.full(ip)) return end(429, { error: 'slow_down' })
+      // a key that worked lately is never held up by somebody else's wrong ones on the same network
+      if (wrong.full(ip) && !((good.get(id) || 0) > Date.now())) return end(429, { error: 'slow_down' })
       if (!KEY.test(key) || (dead.get(id) || 0) > Date.now()) { wrong(ip); return end(401, { error: 'signed_out' }) }
       if (!perKey(id)) return end(429, { error: 'slow_down' })
     }
@@ -61,7 +73,8 @@ export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT,
       if (req.method === 'POST' && size) { try { args = JSON.parse(Buffer.concat(parts).toString('utf8')) } catch { return end(400, { error: 'bad' }) } if (!args || typeof args !== 'object' || Array.isArray(args)) return end(400, { error: 'bad' }) }
       try {
         const j = await call(what === 'sign_in' ? null : key, what, args), s = j.error ? CODE[j.error] || 400 : 200
-        if (j.error === 'signed_out') { wrong(ip); dead.set(id, Date.now() + 3e4); if (dead.size > 2000) dead.clear() }
+        if (j.error === 'signed_out') { wrong(ip); dead.set(id, Date.now() + 3e4); if (dead.size > 2000) dead.clear(); good.delete(id) }
+        else if (what !== 'sign_in' || j.key) { good.set(what === 'sign_in' ? createHash('sha256').update(j.key).digest('base64') : id, Date.now() + 864e5); if (good.size > 500) good.clear() }
         end(s, j.error ? { error: j.error } : j)
       } catch (e) { log('down: ' + String(e.message || e).slice(0, 120)); end(503, { error: 'down' }) }
     })
@@ -70,7 +83,7 @@ export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT,
 
 if (process.argv[1]?.endsWith('door.mjs')) {
   if (!DOOR_APIKEY || !DOOR_JWT) { console.error('no login for the database'); process.exit(1) }
-  const s = createDoor(); s.requestTimeout = 15000; s.headersTimeout = 8000; s.maxConnections = 200
+  const s = createDoor(); s.maxConnections = 1000
   s.listen(+DOOR_PORT, '127.0.0.1', () => console.log('door on 127.0.0.1:' + DOOR_PORT))
   for (const k of ['SIGTERM', 'SIGINT']) process.on(k, () => { s.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000) })
 }

@@ -59,6 +59,12 @@ struct DayView: View {
                 Curve(points: p, lo: 0, hi: 100, color: c, marks: [.init(dot: b)], last: live ? "now" : Words.clock(b.t), back: Look.dayBack, sub: sub, rule: rule,
                       say: "His energy from \(Words.clock(a.t)) to \(Words.clock(b.t)), \(Int(a.v.rounded())) to \(Int(b.v.rounded())) percent")
             }
+        } else if let e = day.energy, m.state != .gone {   // the line is private, because it starts when he gets up
+            let asleep = day.asleep == true
+            VStack(alignment: .leading, spacing: 0) {
+                Head("Energy", "\(Int(e))%", Look.energy(e, asleep: asleep), big: true)
+                Text(Words.energy(e, asleep: asleep)).type(15, .regular, sub).row(20).padding(.top, 3)
+            }
         }
     }
 

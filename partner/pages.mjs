@@ -9,7 +9,7 @@ export const invite = {
   scriptHash: createHash('sha256').update(script).digest('base64'),
   page: shell('Fabi', `${heart}<h1>Fabi, on your phone</h1><p>His pulse, his sleep, his day. And a heart to tap that he feels on his wrist.</p>
 <ol><li><b>Install TestFlight</b><br>Apple's own app for apps that are not in the store. <a href="https://apps.apple.com/app/testflight/id899247664">Get it here</a>.</li>
-<li><b>Install Fabi Now</b><br>${process.env.DOOR_INVITE ? `<a href="${process.env.DOOR_INVITE}">Open the invite</a> and tap install.` : 'Open the invite from TestFlight and tap install.'}</li>
+<li><b>Install Fabi Now</b><br>Open the invite link from his message and tap install.</li>
 <li><b>Open it with your code</b><br>Works once and for 14 days.<span id="w"><span class="code" id="c"></span><a class="go" id="go" href="fabinow://code/">Open Fabi Now</a></span></li>
 <li><b>Allow notifications</b><br>That is how you hear that he tapped back.</li></ol><script>${script}</script>`),
 }
