@@ -1,0 +1,86 @@
+import XCTest
+@testable import Fabi
+
+final class WordsTests: XCTestCase {
+    private func at(_ s: String) -> Date { Door.parse(s)! }
+    private let honolulu = TimeZone(identifier: "Pacific/Honolulu")!, delhi = TimeZone(identifier: "Asia/Kolkata")!, york = TimeZone(identifier: "America/New_York")!
+
+    func testDatesAsTheDatabaseWritesThem() {
+        XCTAssertEqual(at("2026-01-10T08:00:00.123456+00:00").timeIntervalSince(at("2026-01-10T08:00:00Z")), 0.123456, accuracy: 0.0001)
+        XCTAssertEqual(at("2026-01-10T09:00:00+01:00"), at("2026-01-10T08:00:00+00:00"))
+        XCTAssertNil(Door.parse("today"))
+    }
+    func testClockIsHisNotHers() {
+        XCTAssertEqual(Words.clock(at("2026-01-10T08:05:00Z")), "09:05")
+        XCTAssertEqual(Words.clock(at("2026-07-10T08:05:00Z")), "10:05")
+        XCTAssertEqual(Words.clock(at("2026-01-10T23:30:00Z")), "00:30")
+    }
+    func testHoursBetweenThem() {
+        let d = at("2026-01-10T08:00:00Z")
+        XCTAssertEqual(Words.ahead(d, hers: york), "Berlin, 6 h ahead")
+        XCTAssertEqual(Words.ahead(d, hers: delhi), "Berlin, 4½ h behind")
+        XCTAssertEqual(Words.ahead(d, hers: honolulu), "Berlin, 11 h ahead")
+        XCTAssertEqual(Words.ahead(d, hers: Words.berlin), "Berlin, same as yours")
+        XCTAssertEqual(Words.ahead(at("2026-03-15T12:00:00Z"), hers: york), "Berlin, 5 h ahead")   // two weeks where only one of them has changed the clock
+    }
+    func testLengths() {
+        XCTAssertEqual(Words.dur(449), "7h 29m"); XCTAssertEqual(Words.dur(59.6), "1h 00m"); XCTAssertEqual(Words.dur(7), "7m"); XCTAssertEqual(Words.colon(605), "10:05")
+    }
+    func testWeekdayDoesNotSlip() { XCTAssertEqual(Words.weekday(day: "2026-01-10"), "Sat"); XCTAssertEqual(Words.weekday(day: "junk"), "") }
+    func testUsual() { XCTAssertEqual(Words.usual(46, [38.6, 50.2]), "As usual"); XCTAssertEqual(Words.usual(38, [38.6, 50.2]), "Below usual"); XCTAssertEqual(Words.usual(51, [38.6, 50.2]), "Above usual"); XCTAssertNil(Words.usual(5, nil)) }
+    func testOften() { XCTAssertEqual(Words.often(0), "Lately that never happened."); XCTAssertEqual(Words.often(0.4), "Lately that was less than one night a month."); XCTAssertEqual(Words.often(1.2), "Lately that was about 1 night a month."); XCTAssertEqual(Words.often(5.4), "Lately that was about 5 nights a month."); XCTAssertNil(Words.often(nil)) }
+    func testCode() { XCTAssertEqual(Words.code(" ab1c-2de 3f4g5 "), "AB1C2DE3F4"); XCTAssertEqual(Words.code("äöü"), "") }
+
+    func testHeartStory() {
+        let s = at("2026-01-10T12:00:00Z")
+        func h(_ state: String, _ d: Double? = nil, _ b: Double? = nil) -> Heart { Heart(kind: "long", state: state, sentAt: s, deliveredAt: d.map { s + $0 }, tappedBackAt: b.map { s + $0 }) }
+        func t(_ x: Heart?, _ st: HisState, _ after: Double, pulse: Bool = true) -> String? { Words.heart(x, state: st, pulseShown: pulse, at: s + after)?.text }
+        XCTAssertNil(t(nil, .awake, 0))
+        XCTAssertEqual(t(h("waiting"), .awake, 2), "On its way")
+        XCTAssertEqual(t(h("waiting"), .awake, 60), "Waiting for his band")
+        XCTAssertEqual(t(h("waiting"), .asleep, 60), "He gets it when he's up")
+        XCTAssertEqual(t(h("waiting"), .gone, 60), "He gets it when he's back")
+        XCTAssertNil(t(h("waiting"), .paused, 60))
+        XCTAssertEqual(t(h("delivered", 3), .awake, 6), "His wrist buzzed")
+        XCTAssertEqual(t(h("delivered", 3), .awake, 30, pulse: false), "His pulse is coming back")
+        XCTAssertEqual(t(h("delivered", 3), .awake, 30), "No tap back yet")
+        XCTAssertNil(t(h("delivered", 3), .awake, 1900))
+        XCTAssertEqual(t(h("tapped_back", 3, 700), .awake, 705), "He tapped back")
+        XCTAssertNil(t(h("tapped_back", 3, 700), .awake, 700 + 1801))
+        XCTAssertNil(t(h("missed"), .awake, 50000))
+    }
+
+    func testSamples() throws {
+        let s = try XCTUnwrap(Samples.all)
+        XCTAssertEqual(s.days.map(\.id), ["good", "short", "night", "off", "pause"])
+        XCTAssertEqual(s.pings.roughUnderMin, 390)
+        for d in s.days where d.id != "pause" {
+            let n = try XCTUnwrap(d.day.night ?? d.day.live)
+            XCTAssertEqual(try XCTUnwrap(n.deep) + n.light! + n.dreaming!, try XCTUnwrap(n.asleepMin), accuracy: 0.5, d.id)
+            XCTAssertEqual(n.parts!.reduce(0) { $0 + $1.mins }, n.asleepMin! + n.awake!, accuracy: 0.5, d.id)
+            let x = try XCTUnwrap(d.day.strain)
+            XCTAssertEqual(x.physical! + x.stress! + x.autonomic!, x.score, accuracy: 0.11, d.id)
+            XCTAssertEqual(d.day.week?.count, 7)
+        }
+        let good = s.days[0], short = s.days[1], night = s.days[2]
+        XCTAssertEqual(Words.sleep(good.day.night), "Slept well"); XCTAssertEqual(Words.sleep(short.day.night), "Short night")
+        XCTAssertEqual(Words.one(good.now, good.day), "Good day for plans."); XCTAssertEqual(Words.one(short.now, short.day), "Go easy on him today."); XCTAssertEqual(Words.one(night.now, night.day), "Let him sleep.")
+        XCTAssertEqual(Words.ping("r", short.day).title, "Fabi slept 5h 12m"); XCTAssertEqual(Words.ping("a", night.day).body, "Since 00:41 his time"); XCTAssertEqual(Words.ping("b", nil).title, "Fabi tapped back")
+    }
+
+    // The server may leave out anything it has no number for
+    func testAlmostEmptyDay() throws {
+        let j = #"{"state":"on","his_tz":"Europe/Berlin","made_at":"2026-01-10T08:00:00.5+00:00","asleep":false,"asleep_since":null,"energy":null,"night":null,"live":null,"recovery":null,"pulse_day":null,"tonight":null,"energy_day":null,"strain":null,"week":[],"new_field":[1]}"#
+        let d = try Door.decoder.decode(Day.self, from: Data(j.utf8))
+        XCTAssertEqual(Words.sleep(d.night), "Not in yet"); XCTAssertNil(d.strain)
+        let n = try Door.decoder.decode(Now.self, from: Data(#"{"at":1.5,"state":"something new","pulse":null}"#.utf8))
+        XCTAssertEqual(n.state, .gone)
+        XCTAssertEqual(Words.widget(n, d, at: Date()).title, "No signal")
+    }
+
+    // No dashes, no hurried words in anything she reads
+    func testTone() {
+        let s = Samples.all!.days
+        for d in s { for t in [Words.one(d.now, d.day), Words.line(d.now, d.day, at: Date(timeIntervalSince1970: d.now.at))] + Words.widget(d.now, d.day, at: Date(timeIntervalSince1970: d.now.at)).lines { XCTAssertFalse(t.contains("—") || t.contains("--") || t.contains("nil") || t.isEmpty, t) } }
+    }
+}

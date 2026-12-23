@@ -1,0 +1,110 @@
+import XCTest
+
+// Runs the real app against the real door program with a made up database behind it (partner/stand.mjs).
+// Every code opens one situation. Pictures go to /tmp/shots.
+final class ScreensTests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUp() { continueAfterFailure = true; app = XCUIApplication() }
+
+    private func launch(_ args: [String: String]) {
+        app.launchArguments = args.flatMap { ["-" + $0.key, $0.value] }
+        app.launch()
+    }
+    private func shot(_ name: String) {
+        let dir = "/tmp/shots/" + (ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] ?? "phone").replacingOccurrences(of: " ", with: "-")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
+    }
+    private func signIn(_ code: String, file: StaticString = #filePath, line: UInt = #line) {
+        launch(["fresh": "YES"])
+        let f = app.textFields["code"]
+        XCTAssertTrue(f.waitForExistence(timeout: 10), file: file, line: line)
+        f.tap(); f.typeText(code + "\n")
+        if app.buttons["not-now"].waitForExistence(timeout: 8) { app.buttons["not-now"].tap() }
+    }
+    private func reads(_ id: String, _ text: String, _ wait: Double = 8, file: StaticString = #filePath, line: UInt = #line) {
+        let e = app.descendants(matching: .any).matching(identifier: id).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+        XCTAssertTrue(e.waitForExistence(timeout: wait), "\(id) does not say \(text)", file: file, line: line)
+    }
+
+    // ---------- the sample days, every tab, top and bottom
+    func testSampleDays() {
+        for d in ["good", "short", "night", "off", "pause"] {
+            for t in ["now", "sleep", "day"] {
+                for s in d == "pause" ? [""] : t == "now" ? ["", "mid", "end"] : ["", "end"] {
+                    launch(s.isEmpty ? ["sample": d, "tab": t] : ["sample": d, "tab": t, "scroll": s])
+                    XCTAssertTrue(app.buttons["tab-Now"].waitForExistence(timeout: 10))
+                    Thread.sleep(forTimeInterval: s.isEmpty ? 0.6 : 1.2)
+                    shot("\(d)-\(t)\(s.isEmpty ? "" : "-" + s)")
+                }
+            }
+        }
+        for s in ["", "end"] {
+            launch(s.isEmpty ? ["sample": "good", "settings": "YES"] : ["sample": "good", "settings": "YES", "scroll": s])
+            XCTAssertTrue(app.buttons["done"].waitForExistence(timeout: 10)); Thread.sleep(forTimeInterval: 1.4); shot("settings\(s)")
+        }
+    }
+    func testSampleTap() {
+        launch(["sample": "good"])
+        XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 10))
+        app.buttons["buzz-beat"].tap(); app.buttons["heart"].tap()
+        Thread.sleep(forTimeInterval: 0.45); shot("tap-1-out")
+        reads("felt", "He tapped back", 6); shot("tap-2-back")
+        app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("tab-tapped")
+        XCTAssertTrue(app.staticTexts["Sleep"].firstMatch.isHittable)
+        app.swipeRight(); Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertTrue(app.buttons["heart"].isHittable, "swiping goes back to Now")
+        launch(["sample": "night"]); XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 10)); app.buttons["heart"].tap(); reads("felt", "He gets it when he's up"); shot("tap-asleep")
+    }
+
+    // ---------- the door
+    func testWholeWay() {
+        signIn("GOODDAY001")
+        reads("line", "Up since"); reads("clock", "His time"); reads("ring-Sleep", "7:29", 10); shot("live-now")
+        app.buttons["heart"].tap()
+        reads("felt", "His wrist buzzed", 10); shot("live-buzzed")
+        reads("felt", "He tapped back", 12); shot("live-back")
+        app.buttons["heart"].tap(); reads("felt", "Give it a moment")
+        app.buttons["settings"].firstMatch.tap()
+        XCTAssertTrue(app.switches["ping-rough"].waitForExistence(timeout: 8))
+        app.buttons["seg-420"].tap(); app.buttons["seg-0"].tap(); Thread.sleep(forTimeInterval: 1.5); shot("live-settings")
+        app.buttons["done"].tap()
+        // what she set is on the server: a new start of the app still shows it, without a new code
+        app.launchArguments = []; app.launch()
+        reads("line", "Up since", 12)
+        app.buttons["settings"].firstMatch.tap(); XCTAssertTrue(app.buttons["seg-420"].waitForExistence(timeout: 8)); Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertTrue(app.buttons["seg-420"].isSelected, "7 hours is kept"); XCTAssertTrue(app.buttons["seg-0"].isSelected, "when he gets up is kept")
+        app.swipeUp(); app.swipeUp(); app.buttons["sign-out"].tap(); shot("sign-out")
+        app.sheets.buttons["Sign out"].firstMatch.exists ? app.sheets.buttons["Sign out"].firstMatch.tap() : app.buttons.matching(identifier: "Sign out").firstMatch.tap()
+        XCTAssertTrue(app.textFields["code"].waitForExistence(timeout: 8), "signed out")
+        app.launch(); XCTAssertTrue(app.textFields["code"].waitForExistence(timeout: 8), "stays signed out")
+    }
+    func testWrongCode() {
+        launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 10)); shot("welcome")
+        f.tap(); f.typeText("abc\n"); reads("code-note", "10 letters")
+        f.tap(); f.typeText("defghj2\n"); reads("code-note", "does not work"); shot("welcome-wrong")
+        XCTAssertFalse(app.buttons["tab-Now"].exists)
+    }
+    func testAskPings() {
+        launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 10)); f.tap(); f.typeText("GOODDAY002\n")
+        let yes = app.buttons["allow"]
+        guard yes.waitForExistence(timeout: 8) else { return }   // already answered on this simulator
+        shot("ask-pings"); yes.tap()
+        let ok = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+        if ok.waitForExistence(timeout: 6) { ok.tap() }
+        XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 8))
+    }
+    func testStopped() {
+        signIn("STOPPED001"); reads("line", "Up since"); shot("before-stop")
+        XCTAssertTrue(app.buttons["new-code"].waitForExistence(timeout: 20)); shot("stopped")
+        XCTAssertFalse(app.buttons["heart"].exists)
+    }
+    func testSignedOutElsewhere() { signIn("SIGNOUT001"); reads("code-note", "signed out", 20); shot("signed-out") }
+    func testPaused() { signIn("PAUSED0001"); reads("line", "On a break"); app.buttons["heart"].tap(); reads("felt", "Not while he's on a break"); app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("live-paused") }
+    func testServerDown() { signIn("DOWN000001"); reads("line", "Up since"); reads("line", "No answer right now", 25); shot("down"); app.buttons["heart"].tap(); reads("felt", "That did not go out"); shot("down-tap") }
+    func testNothingYet() { signIn("NONIGHT001"); reads("line", "Awake"); reads("ring-Sleep", "Not in yet"); shot("no-night-now"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["no-night"].waitForExistence(timeout: 5)); shot("no-night-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("no-night-day") }
+    func testEarlyNight() { signIn("NIGHT00001"); reads("line", "Asleep since"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.staticTexts["Stages come later in the night."].waitForExistence(timeout: 6)); shot("early-night") }
+    func testBandOff() { signIn("GONE000001"); reads("line", "Last seen"); app.buttons["heart"].tap(); reads("felt", "He gets it when he's back"); shot("gone") }
+    func testPulseComingBack() { signIn("COMING0001"); reads("felt", "His pulse is coming back"); shot("coming-back") }
+}

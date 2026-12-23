@@ -1,0 +1,38 @@
+// node stand.mjs [port] : the real door program with a made up database behind it, for the app's tests. Every code opens one situation.
+import { createServer } from 'node:http'
+import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createDoor } from './door.mjs'
+
+const S = JSON.parse(readFileSync(new URL('../ios/Fabi/Shared/samples.json', import.meta.url))), day = id => S.days.find(d => d.id === id), copy = x => JSON.parse(JSON.stringify(x))
+const CODES = { GOODDAY001: 'good', GOODDAY002: 'good', STOPPED001: 'stop', SIGNOUT001: 'out', PAUSED0001: 'pause', DOWN000001: 'down', NONIGHT001: 'nonight', NIGHT00001: 'night', GONE000001: 'gone', COMING0001: 'coming' }
+const phones = new Map(), port = +(process.argv[2] || 7430), iso = s => new Date(s * 1000).toISOString().replace('Z', '+00:00')
+
+const heart = (p, t) => { if (!p.tap) return null; const e = t - p.tap.at, held = p.kind !== 'good'; return { kind: p.tap.kind, sent_at: iso(p.tap.at), state: held ? 'waiting' : e > 7 ? 'tapped_back' : e > 1.5 ? 'delivered' : 'waiting', delivered_at: held || e <= 1.5 ? null : iso(p.tap.at + 1.5), tapped_back_at: held || e <= 7 ? null : iso(p.tap.at + 7) } }
+const now = p => {
+  const id = { night: 'night', gone: 'off', pause: 'pause' }[p.kind] || 'good', n = copy(day(id).now), e = (Date.now() - p.t0) / 1000, t = +(n.at + e).toFixed(1), out = { ...n, at: t, heart: heart(p, t) }
+  if (n.pulse && p.kind !== 'coming') { out.beats = Array.from({ length: 9 }, (_, i) => [+(t - 8.6 + i).toFixed(1), Math.round(n.pulse + 2 * Math.sin((t - 8.6 + i) / 4))]); out.pulse = out.beats.at(-1)[1] }
+  if (p.kind === 'coming') { out.pulse = null; out.beats = null; out.heart = { kind: 'long', sent_at: iso(t - 34), state: 'delivered', delivered_at: iso(t - 30), tapped_back_at: null } }
+  return out
+}
+const dayOf = p => {
+  if (p.kind === 'pause') return day('pause').day
+  if (p.kind === 'night') { const d = copy(day('night').day); Object.assign(d.live, { settled: false, asleep_min: 34, deep: null, light: null, dreaming: null, awake: null, parts: null }); return d }
+  if (p.kind === 'nonight') return { ...copy(day('good').day), night: null, recovery: null, pulse_day: null, energy: null, energy_day: null, strain: null, tonight: null, week: copy(day('good').day.week).map((w, i) => i > 4 ? { ...w, asleep_min: null, from: null, to: null, strain: null } : w) }
+  return copy(day(p.kind === 'gone' ? 'off' : 'good').day)
+}
+const answer = ({ p_key, p_what, p_args = {} }) => {
+  if (p_what === 'sign_in') { const kind = CODES[p_args.code]; if (!kind) return { error: 'code' }; const key = randomBytes(32).toString('hex'); phones.set(key, { kind, t0: Date.now(), pings: copy(S.pings) }); return { key } }
+  const p = phones.get(p_key), e = p && (Date.now() - p.t0) / 1000
+  if (!p || (p.kind === 'out' && e > 9)) return { error: 'signed_out' }
+  if (p.kind === 'stop' && e > 9) return { error: 'stopped' }
+  if (p.kind === 'down' && e > 9) return null
+  if (p_what === 'now') return now(p)
+  if (p_what === 'day') return dayOf(p)
+  if (p_what === 'touch') { const n = now(p); if (p.kind === 'pause') return { ...n, answer: 'paused' }; if (p.tap && n.at - p.tap.at < 20) return { ...n, answer: 'too_soon' }; p.tap = { kind: p_args.kind, at: n.at }; return { ...now(p), answer: 'waiting' } }
+  if (p_what === 'settings') { for (const k of ['asleep', 'rough', 'back', 'rough_under_min', 'tz']) if (p_args[k] !== undefined) p.pings[k] = p_args[k]; if ('rough_at' in p_args) p.pings.rough_at = p_args.rough_at; return p.pings }
+  if (p_what === 'sign_out') phones.delete(p_key)
+  return { ok: true }
+}
+const db = createServer((q, r) => { let b = ''; q.on('data', c => { b += c }); q.on('end', () => { const a = answer(JSON.parse(b)); r.writeHead(a ? 200 : 500, { 'content-type': 'application/json' }); r.end(JSON.stringify(a ?? { message: 'down' })) }) })
+db.listen(port + 1, '127.0.0.1', () => createDoor({ db: 'http://127.0.0.1:' + (port + 1), apikey: 'x', jwt: 'x', log: () => {}, limits: { ip: 1e5, key: 1e5, signIn: 1e4, signInAll: 1e4, wrong: 1e4 } }).listen(port, '127.0.0.1', () => console.log('stand on ' + port)))

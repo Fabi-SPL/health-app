@@ -1,0 +1,167 @@
+name: Fabi Now
+
+# ios/Fabi: a small app of its own next to the health app. It shares no login, no bundle id and no build number with it.
+#   push to a branch     compile, unit tests, every screen in two phone sizes against the real door program with made up data
+#   tag fabi-*           the same, then signed and uploaded to TestFlight
+#   1st of every month   the same as a tag: a TestFlight build stops opening after 90 days
+# Nothing here prints the address of the door.
+
+on:
+  push:
+    branches: ['redesign/fabi**', main]
+    tags: ['fabi-*']
+    paths: ['ios/Fabi/**', 'partner/**', '.github/workflows/fabi-app.yml']
+  workflow_dispatch:
+    inputs:
+      ship:
+        description: Upload to TestFlight
+        type: boolean
+        default: false
+  schedule:
+    - cron: '41 5 1 * *'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: fabi-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Latest Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$X/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$X/Contents/Developer" xcodebuild -version
+      - name: Project
+        working-directory: ios/Fabi
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          sed -i '' 's|"BUILD_DOOR_URL"|"http://127.0.0.1:7430"|' Shared/Door.swift
+          xcodegen generate
+      - name: Compile
+        working-directory: ios/Fabi
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing -project Fabi.xcodeproj -scheme Fabi -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/dd \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ARCHS=arm64 ONLY_ACTIVE_ARCH=NO > /tmp/build.log 2>&1 || { grep -E "error:" /tmp/build.log | sort -u | head -60; tail -5 /tmp/build.log; exit 1; }
+          grep -E "ios/Fabi/.*warning:" /tmp/build.log | sort -u | head -20 || true
+          echo compiled
+      - name: Phones
+        run: |
+          RT=$(xcrun simctl list runtimes -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).runtimes.filter(r=>r.isAvailable&&r.platform==="iOS").sort((a,b)=>a.version.localeCompare(b.version,undefined,{numeric:true})).at(-1).identifier))')
+          echo "runtime $RT"
+          A=$(xcrun simctl create Tall com.apple.CoreSimulator.SimDeviceType.iPhone-15 "$RT")
+          B=$(xcrun simctl create Small com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation "$RT")
+          echo "TALL=$A" >> "$GITHUB_ENV"; echo "SMALL=$B" >> "$GITHUB_ENV"
+          for D in $A $B; do xcrun simctl boot $D; done
+          for D in $A $B; do xcrun simctl bootstatus $D -b >/dev/null; xcrun simctl status_bar $D override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3; done
+          (nohup node partner/stand.mjs 7430 > /tmp/stand.log 2>&1 &); sleep 2; curl -fsS http://127.0.0.1:7430/up
+      - name: Tests, tall phone
+        working-directory: ios/Fabi
+        run: |
+          mkdir -p /tmp/shots
+          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$TALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO > /tmp/tall.log 2>&1; R=$?
+          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tall.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
+          exit $R
+      - name: Tests, small phone
+        if: ${{ !cancelled() }}
+        working-directory: ios/Fabi
+        run: |
+          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$SMALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO \
+            -only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay > /tmp/small.log 2>&1; R=$?
+          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/small.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -40
+          exit $R
+      - name: A ping on the lock screen
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $TALL com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $TALL screenshot /tmp/shots/ping-$K.png; done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: shots, path: "/tmp/shots", retention-days: 3 }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: logs, path: "/tmp/*.log", retention-days: 3 }
+
+  ship:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/fabi-') || github.event_name == 'schedule' || inputs.ship
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Latest Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$X/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Keys
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          DIST_P12_BASE64: ${{ secrets.DIST_P12_BASE64 }}
+          DIST_P12_PASSWORD: ${{ secrets.DIST_P12_PASSWORD }}
+          DIST_CERT_ID: ${{ secrets.DIST_CERT_ID }}
+          FABI_DOOR_URL: ${{ secrets.FABI_DOOR_URL }}
+        run: |
+          for N in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 DIST_P12_BASE64 DIST_P12_PASSWORD DIST_CERT_ID FABI_DOOR_URL; do eval "V=\${$N}"; [ -n "$V" ] || { echo "::error::secret $N is missing"; exit 1; }; done
+          mkdir -p ~/private_keys; P="$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"; printf '%s' "$ASC_KEY_P8" > "$P"; chmod 600 "$P"; echo "ASC_KEY_PATH=$P" >> "$GITHUB_ENV"
+          KC="$RUNNER_TEMP/signing.keychain-db"; KP=$(openssl rand -hex 16)
+          security create-keychain -p "$KP" "$KC"; security set-keychain-settings -lut 21600 "$KC"; security unlock-keychain -p "$KP" "$KC"
+          printf '%s' "$DIST_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -P "$DIST_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"; rm -f "$RUNNER_TEMP/dist.p12"
+          curl -fsSL -o "$RUNNER_TEMP/wwdr.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer; security import "$RUNNER_TEMP/wwdr.cer" -k "$KC" || true
+          security set-key-partition-list -S apple-tool:,apple: -k "$KP" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KC" | grep -q "Apple Distribution" || { echo "::error::distribution identity did not import"; exit 1; }
+          echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          export ASC_KEY_PATH="$P"
+          for B in com.fabi.fabi com.fabi.fabi.widgets com.fabi.fabi.notify; do node partner/asc.mjs profile $B "$DIST_CERT_ID" --install; done
+          case "$FABI_DOOR_URL" in https://*) ;; *) echo "::error::the door address must be https"; exit 1 ;; esac
+          sed -i '' "s|\"BUILD_DOOR_URL\"|\"${FABI_DOOR_URL%/}\"|" ios/Fabi/Shared/Door.swift
+          ! grep -q BUILD_DOOR_URL ios/Fabi/Shared/Door.swift
+      - name: Build number
+        run: |
+          APP=$(node partner/asc.mjs raw GET "/v1/apps?filter[bundleId]=com.fabi.fabi&fields[apps]=bundleId" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).data[0].id))')
+          LAST=$(node partner/asc.mjs raw GET "/v1/builds?filter[app]=${APP}&limit=200&fields[builds]=version" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(Math.max(0,...JSON.parse(s).data.map(b=>parseInt(b.attributes.version,10)||0))))')
+          case "$LAST" in ''|*[!0-9]*) echo "::error::no answer about earlier builds"; exit 1 ;; esac
+          echo "BUILD_NUM=$((LAST + 1))" >> "$GITHUB_ENV"; echo "APP_ID=$APP" >> "$GITHUB_ENV"; echo "build $((LAST + 1))"
+      - name: Archive and export
+        working-directory: ios/Fabi
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+          sed -i '' "s|__TEAM_ID__|${APPLE_TEAM_ID}|" ExportOptions.plist
+          xcodebuild archive -project Fabi.xcodeproj -scheme Fabi -destination 'generic/platform=iOS' -configuration Release -archivePath "$RUNNER_TEMP/Fabi.xcarchive" -derivedDataPath "$RUNNER_TEMP/dd" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" CURRENT_PROJECT_VERSION="$BUILD_NUM" > archive.log 2>&1 || true
+          grep -q "ARCHIVE SUCCEEDED" archive.log || { grep -E "error:" archive.log | sort -u | head -40; tail -30 archive.log; exit 1; }
+          A="$RUNNER_TEMP/Fabi.xcarchive/Products/Applications/Fabi.app"
+          for X in FabiWidgets FabiNotify; do test -d "$A/PlugIns/$X.appex" || { echo "::error::$X is missing from the app"; exit 1; }; done
+          for X in "$A" "$A/PlugIns/FabiWidgets.appex" "$A/PlugIns/FabiNotify.appex"; do codesign -d --entitlements - --xml "$X" 2>/dev/null | grep -q "com.fabi.fabi.shared" || { echo "::error::no shared key group in $(basename "$X")"; exit 1; }; done
+          codesign -d --entitlements - --xml "$A" 2>/dev/null | grep -q "aps-environment" || { echo "::error::no push in the app"; exit 1; }
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Fabi.xcarchive" -exportOptionsPlist ExportOptions.plist -exportPath "$RUNNER_TEMP/export" 2>&1 | tail -5
+          test -n "$(find "$RUNNER_TEMP/export" -name '*.ipa')"
+      - name: Upload
+        run: |
+          IPA=$(find "$RUNNER_TEMP/export" -name '*.ipa' | head -1)
+          set -o pipefail
+          xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$RUNNER_TEMP/altool.log" | grep -vi "http" | tail -8
+          if grep -qiE "UPLOAD FAILED|Failed to upload package|Validation failed" "$RUNNER_TEMP/altool.log"; then echo "::error::Apple refused the build"; exit 1; fi
+          echo "uploaded build $BUILD_NUM"
+      - name: Take the keys off the machine
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true; rm -f ~/private_keys/AuthKey_*.p8
+      - name: Keep the monthly build alive
+        if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/fabi-app.yml/enable" || true

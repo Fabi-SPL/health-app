@@ -7,6 +7,7 @@ name: iOS redesign check
 on:
   push:
     branches: ['redesign/**']
+    paths-ignore: ['ios/Fabi/**', 'partner/**', '.github/workflows/fabi-app.yml']
   workflow_dispatch:
 
 concurrency:

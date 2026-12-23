@@ -1,0 +1,7 @@
+Fabi.xcodeproj/
+App/Info.plist
+App/Fabi.entitlements
+Widgets/Info.plist
+Widgets/FabiWidgets.entitlements
+Notify/Info.plist
+Notify/FabiNotify.entitlements
