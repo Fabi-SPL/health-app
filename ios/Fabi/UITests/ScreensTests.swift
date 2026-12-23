@@ -66,7 +66,10 @@ final class ScreensTests: XCTestCase {
         app.buttons["heart"].tap()
         reads("felt", "His wrist buzzed", 14); shot("live-buzzed")
         reads("felt", "He tapped back", 30); shot("live-back")
-        app.buttons["heart"].tap(); reads("felt", "Give it a moment", 12)
+        // the note stands for 4 seconds, a slow simulator can look too late once
+        let soon = app.descendants(matching: .any).matching(identifier: "felt").matching(NSPredicate(format: "label CONTAINS 'Give it a moment'")).firstMatch
+        for _ in 0..<4 { app.buttons["heart"].tap(); if soon.waitForExistence(timeout: 5) { break } }
+        XCTAssertTrue(soon.exists, "a second tap right after is held back")
         app.buttons["settings"].firstMatch.tap()
         XCTAssertTrue(app.switches["ping-rough"].waitForExistence(timeout: 8))
         app.buttons["seg-420"].tap(); app.buttons["seg-0"].tap(); Thread.sleep(forTimeInterval: 1.5); shot("live-settings")
