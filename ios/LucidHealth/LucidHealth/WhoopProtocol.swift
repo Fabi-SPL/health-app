@@ -244,6 +244,131 @@ enum DoubleTapRouter {
     }
 }
 
+struct PendingDoubleTap: Codable, Equatable {
+    let userId: String
+    let strapUnix: UInt32
+    let hr: Int
+    let isWorn: Bool
+    let rawHex: String
+    let capturedAtUnix: TimeInterval
+    var attempts: Int
+}
+
+enum DoubleTapSendDisposition: Equatable {
+    case delivered
+    case reauthAndRetry
+    case retryLater
+    case dropPermanentFailure
+}
+
+struct DoubleTapOutbox: Codable, Equatable {
+    static let maxAgeSec: TimeInterval = 3600
+    static let maxFutureSkewSec: TimeInterval = 120
+    static let maxPending: Int = 64
+    static let maxDeliveredHistory: Int = 64
+
+    private(set) var pending: [PendingDoubleTap] = []
+    private(set) var deliveredStrapUnix: [UInt32] = []
+
+    static func isExpired(_ item: PendingDoubleTap, now: Date) -> Bool {
+        let nowUnix = now.timeIntervalSince1970
+        let strapAge = nowUnix - Double(item.strapUnix)
+        return strapAge > maxAgeSec
+            || strapAge < -maxFutureSkewSec
+            || (nowUnix - item.capturedAtUnix) > maxAgeSec
+    }
+
+    static func classifyHTTPStatus(_ statusCode: Int) -> DoubleTapSendDisposition {
+        if (200..<300).contains(statusCode) || statusCode == 409 { return .delivered }
+        if statusCode == 401 || statusCode == 403 { return .reauthAndRetry }
+        if statusCode == 0 || statusCode == 408 || statusCode == 429 || statusCode >= 500 { return .retryLater }
+        return .dropPermanentFailure
+    }
+
+    @discardableResult
+    mutating func pruneExpired(now: Date = Date(), activeUserId: String? = nil) -> Int {
+        let before = pending.count
+        pending.removeAll { item in
+            if Self.isExpired(item, now: now) { return true }
+            if let uid = activeUserId, !uid.isEmpty, !item.userId.isEmpty, item.userId != uid { return true }
+            return false
+        }
+        pending.sort {
+            if $0.strapUnix != $1.strapUnix { return $0.strapUnix < $1.strapUnix }
+            return $0.capturedAtUnix < $1.capturedAtUnix
+        }
+        return before - pending.count
+    }
+
+    @discardableResult
+    mutating func enqueue(
+        userId: String = "",
+        strapUnix: UInt32,
+        hr: Int,
+        isWorn: Bool,
+        rawBytes: Data?,
+        now: Date = Date()
+    ) -> Bool {
+        pruneExpired(now: now, activeUserId: userId.isEmpty ? nil : userId)
+        let hex = (rawBytes ?? Data()).map { String(format: "%02x", $0) }.joined()
+        let candidate = PendingDoubleTap(
+            userId: userId,
+            strapUnix: strapUnix,
+            hr: hr,
+            isWorn: isWorn,
+            rawHex: hex,
+            capturedAtUnix: now.timeIntervalSince1970,
+            attempts: 0
+        )
+        guard !Self.isExpired(candidate, now: now) else { return false }
+        guard !deliveredStrapUnix.contains(strapUnix),
+              !pending.contains(where: { $0.strapUnix == strapUnix }) else {
+            return false
+        }
+        pending.append(candidate)
+        pending.sort {
+            if $0.strapUnix != $1.strapUnix { return $0.strapUnix < $1.strapUnix }
+            return $0.capturedAtUnix < $1.capturedAtUnix
+        }
+        if pending.count > Self.maxPending {
+            pending.removeFirst(pending.count - Self.maxPending)
+        }
+        return true
+    }
+
+    mutating func peekOldest(now: Date = Date(), activeUserId: String? = nil) -> PendingDoubleTap? {
+        pruneExpired(now: now, activeUserId: activeUserId)
+        return pending.first
+    }
+
+    @discardableResult
+    mutating func recordAttemptStarted(strapUnix: UInt32) -> PendingDoubleTap? {
+        guard let idx = pending.firstIndex(where: { $0.strapUnix == strapUnix }) else { return nil }
+        pending[idx].attempts += 1
+        return pending[idx]
+    }
+
+    mutating func markDelivered(strapUnix: UInt32, now: Date = Date()) {
+        pending.removeAll { $0.strapUnix == strapUnix }
+        if !deliveredStrapUnix.contains(strapUnix) {
+            deliveredStrapUnix.append(strapUnix)
+            if deliveredStrapUnix.count > Self.maxDeliveredHistory {
+                deliveredStrapUnix.removeFirst(deliveredStrapUnix.count - Self.maxDeliveredHistory)
+            }
+        }
+        pruneExpired(now: now)
+    }
+
+    mutating func dropEntry(strapUnix: UInt32) {
+        pending.removeAll { $0.strapUnix == strapUnix }
+    }
+
+    mutating func clearAll() {
+        pending.removeAll()
+        deliveredStrapUnix.removeAll()
+    }
+}
+
 enum ImAwakeSuppressionGate {
     static let suppressionWindowSec: TimeInterval = 6 * 3600
 

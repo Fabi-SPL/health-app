@@ -4998,6 +4998,7 @@ extension BLEManager: CBPeripheralDelegate {
     /// turn every double tap for the rest of the morning into an alarm-stop and
     /// eat the quick-tag sheet.
     var isAlarmRinging: Bool {
+        if isNapAlarmRinging { return true }
         if !wakeRampWorkItems.isEmpty { return true }
         if let at = lastAlarmFireAt, Date().timeIntervalSince(at) < 300 { return true }
         return false
@@ -5081,6 +5082,7 @@ extension BLEManager: CBPeripheralDelegate {
         let wasNapAlarm = isNapAlarmRinging || napArmed
         lastAlarmFireAt = nil
         isNapAlarmRinging = false
+        doubleTapDebounce = Date()
         cancelPartnerTouchSequence(stopMotor: false)
         cancelWakeHapticRamp()
         cancelAlarmBuzzChain(idPrefix: "lucid_nap_alarm")
@@ -5278,6 +5280,7 @@ extension BLEManager: CBPeripheralDelegate {
 
     func stopSmartNap(reason: String = "stopped_by_you") async {
         isNapAlarmRinging = false
+        doubleTapDebounce = Date()
         cancelWakeHapticRamp()
         cancelAlarmBuzzChain(idPrefix: "lucid_nap_alarm")
         cancelNapHardCapBackup()
@@ -5388,6 +5391,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     private func pollPartnerTouchIfNeeded() {
+        supabase.flushPendingDoubleTapsIfNeeded()
         let now = Date()
         guard !partnerTouchPollInFlight,
               now.timeIntervalSince(lastPartnerTouchPollAt) >= 6.0,

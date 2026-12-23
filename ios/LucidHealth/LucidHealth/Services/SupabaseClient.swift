@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import UIKit
 
 /// Combined health + food Supabase client for LucidHealth.
@@ -205,9 +206,267 @@ class SupabaseClient {
     private let queueURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("lucid_offline_write_queue.jsonl")
 
+    private let doubleTapIO = DispatchQueue(label: "com.lucid.doubleTapOutbox")
+    private var isFlushingDoubleTaps = false
+    private var hasPendingDoubleTapsCached = false
+    private var doubleTapRetryScheduled = false
+    private var doubleTapOutbox = DoubleTapOutbox()
+    private let doubleTapPathMonitor = NWPathMonitor()
+    private let doubleTapOutboxURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("lucid_pending_double_taps.json")
+
     init() {
+        doubleTapIO.sync { loadDoubleTapOutboxLocked() }
+        doubleTapPathMonitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            self?.flushPendingDoubleTapsIfNeeded()
+        }
+        doubleTapPathMonitor.start(queue: doubleTapIO)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.flushPendingDoubleTapsIfNeeded()
+        }
         // Flush any queued writes from previous sessions
-        Task { await flushOfflineQueue() }
+        Task {
+            await flushPendingDoubleTaps()
+            await flushOfflineQueue()
+        }
+    }
+
+    private func loadDoubleTapOutboxLocked() {
+        if let data = try? Data(contentsOf: doubleTapOutboxURL),
+           let decoded = try? JSONDecoder().decode(DoubleTapOutbox.self, from: data) {
+            doubleTapOutbox = decoded
+            let dropped = doubleTapOutbox.pruneExpired(now: Date(), activeUserId: userId)
+            hasPendingDoubleTapsCached = !doubleTapOutbox.pending.isEmpty
+            if dropped > 0 { saveDoubleTapOutboxLocked() }
+        } else {
+            doubleTapOutbox = DoubleTapOutbox()
+            hasPendingDoubleTapsCached = false
+        }
+    }
+
+    private func saveDoubleTapOutboxLocked() {
+        hasPendingDoubleTapsCached = !doubleTapOutbox.pending.isEmpty
+        if doubleTapOutbox.pending.isEmpty && doubleTapOutbox.deliveredStrapUnix.isEmpty {
+            try? FileManager.default.removeItem(at: doubleTapOutboxURL)
+            return
+        }
+        guard let encoded = try? JSONEncoder().encode(doubleTapOutbox) else { return }
+        let dir = doubleTapOutboxURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? encoded.write(to: doubleTapOutboxURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        var url = doubleTapOutboxURL
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? url.setResourceValues(rv)
+    }
+
+    func purgeDoubleTapOutbox() {
+        doubleTapIO.sync {
+            doubleTapOutbox.clearAll()
+            saveDoubleTapOutboxLocked()
+        }
+    }
+
+    func flushPendingDoubleTapsIfNeeded() {
+        let shouldFlush = doubleTapIO.sync { hasPendingDoubleTapsCached && !isFlushingDoubleTaps }
+        guard shouldFlush else { return }
+        Task { await flushPendingDoubleTaps() }
+    }
+
+    private func scheduleDoubleTapRetry(after seconds: Double) {
+        let armed: Bool = doubleTapIO.sync {
+            guard hasPendingDoubleTapsCached, !doubleTapRetryScheduled else { return false }
+            doubleTapRetryScheduled = true
+            return true
+        }
+        guard armed else { return }
+        doubleTapIO.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self else { return }
+            self.doubleTapRetryScheduled = false
+            guard self.hasPendingDoubleTapsCached, !self.isFlushingDoubleTaps else { return }
+            Task { await self.flushPendingDoubleTaps() }
+        }
+    }
+
+    private func enqueueAndFlushDoubleTap(data eventData: [String: Any]?, rawBytes: Data?) {
+        let now = Date()
+        let parsedUnix: UInt32 = {
+            if let n = (eventData?["strap_unix"] as? NSNumber)?.int64Value, n > 0, n <= Int64(UInt32.max) {
+                return UInt32(n)
+            }
+            if let i = eventData?["strap_unix"] as? Int, i > 0, i <= Int(UInt32.max) {
+                return UInt32(i)
+            }
+            if let u = eventData?["strap_unix"] as? UInt32, u > 0 {
+                return u
+            }
+            return WhoopProtocol.parseDoubleTapTimestamp(rawBytes ?? Data(), fallback: now)
+        }()
+        let hr = (eventData?["hr"] as? NSNumber)?.intValue ?? (eventData?["hr"] as? Int) ?? 0
+        let isWorn = (eventData?["is_worn"] as? NSNumber)?.boolValue ?? (eventData?["is_worn"] as? Bool) ?? false
+        let queuedCount: Int? = doubleTapIO.sync {
+            let added = doubleTapOutbox.enqueue(
+                userId: userId,
+                strapUnix: parsedUnix,
+                hr: hr,
+                isWorn: isWorn,
+                rawBytes: rawBytes,
+                now: now
+            )
+            saveDoubleTapOutboxLocked()
+            return added ? doubleTapOutbox.pending.count : nil
+        }
+        if let count = queuedCount {
+            log("Double-tap outbox queued (pending=\(count))")
+        }
+        Task { await flushPendingDoubleTaps() }
+    }
+
+    private func alreadyInsertedDoubleTap(strapUnix: UInt32, token: String) async -> Bool {
+        let uid = userId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? userId
+        let path = "\(baseURL)/rest/v1/whoop_events?select=id&user_id=eq.\(uid)&event_type=eq.double_tap&event_data->>strap_unix=eq.\(strapUnix)&limit=1"
+        guard let url = URL(string: path) else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 6.0
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+            return false
+        }
+        return !rows.isEmpty
+    }
+
+    func flushPendingDoubleTaps() async {
+        let claimed: Bool = doubleTapIO.sync {
+            guard hasPendingDoubleTapsCached, !isFlushingDoubleTaps else { return false }
+            isFlushingDoubleTaps = true
+            return true
+        }
+        guard claimed else { return }
+
+        let bgId: UIBackgroundTaskIdentifier = await MainActor.run {
+            var taskId: UIBackgroundTaskIdentifier = .invalid
+            taskId = UIApplication.shared.beginBackgroundTask(withName: "com.lucid.doubleTapFlush") {
+                UIApplication.shared.endBackgroundTask(taskId)
+            }
+            return taskId
+        }
+        defer {
+            doubleTapIO.sync { isFlushingDoubleTaps = false }
+            if bgId != .invalid {
+                Task { @MainActor in UIApplication.shared.endBackgroundTask(bgId) }
+            }
+        }
+
+        let iso = ISO8601DateFormatter()
+        while true {
+            let nextItem: PendingDoubleTap? = doubleTapIO.sync {
+                let before = doubleTapOutbox.pending.count
+                let item = doubleTapOutbox.peekOldest(now: Date(), activeUserId: userId)
+                if doubleTapOutbox.pending.count != before {
+                    saveDoubleTapOutboxLocked()
+                }
+                return item
+            }
+            guard let item = nextItem else { break }
+
+            do {
+                try await ensureAuth()
+            } catch {
+                scheduleDoubleTapRetry(after: 10.0)
+                break
+            }
+            guard var token = accessToken else {
+                scheduleDoubleTapRetry(after: 10.0)
+                break
+            }
+
+            if item.attempts > 0, await alreadyInsertedDoubleTap(strapUnix: item.strapUnix, token: token) {
+                let rem: Int = doubleTapIO.sync {
+                    doubleTapOutbox.markDelivered(strapUnix: item.strapUnix, now: Date())
+                    saveDoubleTapOutboxLocked()
+                    return doubleTapOutbox.pending.count
+                }
+                log("Double-tap outbox deduplicated prior commit (remaining=\(rem))")
+                continue
+            }
+
+            let activeAttempt: Int = doubleTapIO.sync {
+                let updated = doubleTapOutbox.recordAttemptStarted(strapUnix: item.strapUnix)
+                saveDoubleTapOutboxLocked()
+                return updated?.attempts ?? (item.attempts + 1)
+            }
+
+            func postItem(bearer: String) async -> Int {
+                guard let url = URL(string: "\(baseURL)/rest/v1/whoop_events") else { return 400 }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 10.0
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue(anonKey, forHTTPHeaderField: "apikey")
+                req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+                var body: [String: Any] = [
+                    "user_id": userId,
+                    "event_type": "double_tap",
+                    "recorded_at": iso.string(from: Date(timeIntervalSince1970: TimeInterval(item.strapUnix))),
+                    "source": "whoop_ble",
+                    "event_data": [
+                        "strap_unix": Int(item.strapUnix),
+                        "hr": item.hr,
+                        "is_worn": item.isWorn
+                    ]
+                ]
+                if !item.rawHex.isEmpty { body["raw_bytes"] = item.rawHex }
+                guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return 400 }
+                req.httpBody = payload
+                guard let (_, resp) = try? await session.data(for: req) else { return 0 }
+                return (resp as? HTTPURLResponse)?.statusCode ?? 0
+            }
+
+            var statusCode = await postItem(bearer: token)
+            if DoubleTapOutbox.classifyHTTPStatus(statusCode) == .reauthAndRetry {
+                accessToken = nil
+                tokenExpiry = nil
+                try? await ensureAuth()
+                if let fresh = accessToken {
+                    token = fresh
+                    if await alreadyInsertedDoubleTap(strapUnix: item.strapUnix, token: fresh) {
+                        statusCode = 200
+                    } else {
+                        statusCode = await postItem(bearer: fresh)
+                    }
+                }
+            }
+
+            switch DoubleTapOutbox.classifyHTTPStatus(statusCode) {
+            case .delivered:
+                let rem: Int = doubleTapIO.sync {
+                    doubleTapOutbox.markDelivered(strapUnix: item.strapUnix, now: Date())
+                    saveDoubleTapOutboxLocked()
+                    return doubleTapOutbox.pending.count
+                }
+                log("Double-tap outbox delivered (remaining=\(rem))")
+            case .dropPermanentFailure:
+                let rem: Int = doubleTapIO.sync {
+                    doubleTapOutbox.dropEntry(strapUnix: item.strapUnix)
+                    saveDoubleTapOutboxLocked()
+                    return doubleTapOutbox.pending.count
+                }
+                log("Double-tap outbox dropped permanent HTTP \(statusCode) (remaining=\(rem))")
+            case .reauthAndRetry, .retryLater:
+                let delay = min(45.0, 5.0 * pow(3.0, Double(min(max(activeAttempt - 1, 0), 2))))
+                scheduleDoubleTapRetry(after: delay)
+                return
+            }
+        }
     }
 
     // Callers hold queueIO. Legacy UserDefaults rows are older, so they come first until the next flush commit.
@@ -554,6 +813,7 @@ class SupabaseClient {
 
                 if statusCode < 300 {
                     log("Pushed HR:\(hr) HRV:\(String(format: "%.1f", hrv))")
+                    flushPendingDoubleTapsIfNeeded()
                     // Flush any queued writes while we have connectivity
                     await flushOfflineQueue()
                 } else {
@@ -2244,6 +2504,10 @@ class SupabaseClient {
     func pushWhoopEvent(type eventType: String,
                         data eventData: [String: Any]? = nil,
                         rawBytes: Data? = nil) {
+        if eventType == "double_tap" {
+            enqueueAndFlushDoubleTap(data: eventData, rawBytes: rawBytes)
+            return
+        }
         Task {
             do {
                 try await ensureAuth()
@@ -2986,8 +3250,20 @@ class SupabaseClient {
     // MARK: - Credential Management
 
     static func saveCredentials(email: String, password: String) {
+        let prev = UserDefaults.standard.string(forKey: "lucidhealth_email") ?? ""
+        if !prev.isEmpty && prev != email {
+            shared.purgeDoubleTapOutbox()
+        }
         UserDefaults.standard.set(email, forKey: "lucidhealth_email")
         UserDefaults.standard.set(password, forKey: "lucidhealth_password")
+    }
+
+    static func clearCredentials() {
+        UserDefaults.standard.removeObject(forKey: "lucidhealth_email")
+        UserDefaults.standard.removeObject(forKey: "lucidhealth_password")
+        shared.accessToken = nil
+        shared.tokenExpiry = nil
+        shared.purgeDoubleTapOutbox()
     }
 
     static var hasCredentials: Bool {
