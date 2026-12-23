@@ -1,0 +1,148 @@
+-- Takes v262 out again: her functions, tables and roles go, and the functions it closed open again. Her link, codes and hearts go with it.
+begin;
+set local lock_timeout = '2s';
+
+create or replace function public.partner_settings(p jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  if p ? 'tz' and not exists (select 1 from pg_catalog.pg_timezone_names where name = p->>'tz') then raise exception 'unknown time zone' using errcode = '22023'; end if;
+  update partner_app.link set
+    ping_asleep = coalesce((p->>'asleep')::boolean, ping_asleep), ping_rough = coalesce((p->>'rough')::boolean, ping_rough), ping_back = coalesce((p->>'back')::boolean, ping_back),
+    rough_under_min = coalesce((p->>'rough_under_min')::int, rough_under_min), rough_at = case when p ? 'rough_at' then (p->>'rough_at')::time else rough_at end, tz = coalesce(p->>'tz', tz)
+  where partner = l.partner returning * into l;
+  return jsonb_build_object('asleep', l.ping_asleep, 'rough', l.ping_rough, 'back', l.ping_back, 'rough_under_min', l.rough_under_min, 'rough_at', to_char(l.rough_at, 'HH24:MI'), 'tz', l.tz);
+end $$;
+
+drop function public.partner_call(text, text, jsonb), public.partner_pings_due(), public.partner_ping_done(uuid, text, text);
+drop function partner_app.new_code(uuid, int), partner_app.fell_asleep(uuid, timestamptz), partner_app.night_so_far(uuid), partner_app.pulse_line(uuid, timestamptz, timestamptz, int), partner_app.hash(text);
+drop table partner_app.codes, partner_app.devices;
+drop index partner_app.pings_once_a_night;
+alter table partner_app.pings drop column night;
+create or replace function public.partner_touch(p_kind text) returns text language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; last partner_app.touches;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  select * into last from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  if last.sent_at > now() - interval '20 seconds'
+     or (select count(*) from partner_app.touches where partner = l.partner and sent_at > now() - interval '1 hour') >= 30 then return 'too_soon'; end if;
+  if last.id is not null and last.delivered_at is null then
+    update partner_app.touches set kind = p_kind, sent_at = now() where id = last.id;
+  else
+    insert into partner_app.touches (partner, kind) values (l.partner, p_kind);
+  end if;
+  return 'waiting';
+end $$;
+create or replace function public.partner_next_touch() returns jsonb language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object('id', t.id, 'kind', t.kind)
+  from partner_app.link l
+  cross join lateral (select * from partner_app.touches x where x.partner = l.partner order by x.sent_at desc limit 1) t
+  cross join lateral (select r.recorded_at, r.heart_rate from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1) h
+  where l.owner = auth.uid() and l.revoked_at is null and l.paused_at is null and l.buzz_allowed and t.delivered_at is null
+    and h.recorded_at > now() - interval '1 minute' and h.heart_rate > 0 and (partner_app.sleep_now(l.owner)).surely_awake
+$$;
+create or replace function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; h record; t partner_app.touches; bpm int; state text;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  if l.paused_at is not null then state := 'paused';
+  else
+    select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
+    state := case when h.recorded_at is null or h.recorded_at < now() - interval '3 minutes' or coalesce(h.heart_rate, 0) = 0 then 'no_signal'
+                  when (partner_app.sleep_now(l.owner)).asleep then 'asleep' else 'awake' end;
+    if state <> 'no_signal' and h.recorded_at > now() - interval '10 seconds' and h.heart_rate between 30 and 220
+       and exists (select 1 from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '30 seconds' and r.heart_rate <> h.heart_rate)
+    then bpm := h.heart_rate; end if;
+  end if;
+  return jsonb_build_object('state', state, 'pulse', bpm, 'heart', case when t.id is null then null else jsonb_build_object('kind', t.kind, 'sent_at', t.sent_at,
+    'state', case when t.answered_at is not null then 'tapped_back' when t.delivered_at is not null then 'delivered' else 'waiting' end, 'tapped_back_at', t.answered_at) end);
+end $$;
+create or replace function public.partner_stop() returns boolean language plpgsql security definer set search_path = '' as $$
+declare who uuid;
+begin
+  update partner_app.link set revoked_at = now() where owner = auth.uid() and revoked_at is null returning partner into who;
+  if who is null then return false; end if;
+  delete from partner_app.touches where partner = who;
+  delete from partner_app.pings where partner = who;
+  delete from auth.sessions where user_id = who;
+  return true;
+end $$;
+create or replace function public.partner_day() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; o uuid; d date := (now() at time zone 'Europe/Berlin')::date; j jsonb; n record; parts jsonb; z record;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  if l.paused_at is not null then return jsonb_build_object('state', 'paused', 'since', l.paused_at); end if;
+  o := l.owner;
+  select c.day into j from partner_app.day_cache c where c.owner = o and c.made_at > now() - interval '3 minutes';
+  if found then return j; end if;
+  select h.metric_date, h.sleep_start, h.sleep_end, h.deep_sleep_min d, h.light_sleep_min li, h.rem_sleep_min r, h.awake_min a into n
+    from public.health_metrics h where h.user_id = o and h.metric_date = d and h.sleep_start is not null and h.sleep_end is not null and h.night_data = 'complete';
+  if n.metric_date is not null then
+    select jsonb_agg(jsonb_build_array(x->>'stage', (x->>'mins')::int) order by x->>'start_at') into parts
+      from public.sleep_stage_segments_cache c, jsonb_array_elements(c.segments) x where c.user_id = o and c.metric_date = d;
+  end if;
+  select s.asleep into z from partner_app.sleep_now(o) s;
+  j := jsonb_build_object('state', 'on', 'his_tz', 'Europe/Berlin',
+    'night', case when n.metric_date is null then null else jsonb_build_object('from', n.sleep_start, 'to', n.sleep_end, 'asleep_min', n.d + n.li + n.r, 'deep', n.d, 'light', n.li, 'dreaming', n.r, 'awake', n.a, 'parts', parts) end,
+    'asleep_since', case when z.asleep then (select w.sleep_onset_at from public.smart_wake_sessions w where w.user_id = o and w.sleep_onset_at > now() - interval '14 hours' and w.sleep_onset_at <= now() order by w.sleep_onset_at desc limit 1) end,
+    'energy', public.body_battery_now(o),
+    'energy_today', (select jsonb_agg(jsonb_build_array(b.at, b.value) order by b.at) from (select e.at, e.value, row_number() over (order by e.at desc) k from public.body_battery_series(o, d) e) b where b.k % 6 = 1),
+    'strain', (select h.strain_score from public.health_metrics h where h.user_id = o and h.metric_date = d),
+    'week', (select jsonb_agg(jsonb_build_object('day', g::date, 'asleep_min', case when h.night_data = 'complete' then h.deep_sleep_min + h.light_sleep_min + h.rem_sleep_min end, 'strain', h.strain_score) order by g)
+             from generate_series(d - 6, d, interval '1 day') g left join public.health_metrics h on h.user_id = o and h.metric_date = g::date));
+  insert into partner_app.day_cache values (o, now(), j) on conflict (owner) do update set made_at = excluded.made_at, day = excluded.day;
+  return j;
+end $$;
+create or replace function partner_app.problems() returns setof text language sql stable security definer set search_path = '' as $$
+  select 'her login can read or write ' || c.oid::regclass from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where n.nspname in ('public', 'storage', 'graphql_public', 'radar', 'auth', 'partner_app') and c.relkind in ('r', 'p', 'v', 'm', 'f')
+     and has_schema_privilege('partner', n.oid, 'usage') and has_table_privilege('partner', c.oid, 'select, insert, update, delete')
+  union all
+  select 'her login can run ' || p.oid::regprocedure from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+   where n.nspname in ('public', 'storage', 'graphql_public', 'radar', 'partner_app') and p.prosecdef and has_schema_privilege('partner', n.oid, 'usage')
+     and has_function_privilege('partner', p.oid, 'execute') and p.oid not in ('public.partner_touch(text)'::regprocedure, 'public.partner_now()'::regprocedure, 'public.partner_day()'::regprocedure, 'public.partner_settings(jsonb)'::regprocedure)
+  union all
+  select 'five hearts reached him this week and no double tap came in, the health app may have lost the gesture'
+   where (select count(*) from partner_app.touches where delivered_at > now() - interval '7 days') >= 5
+     and not exists (select 1 from public.whoop_events where event_type = 'double_tap' and recorded_at > now() - interval '7 days')
+     and exists (select 1 from public.whoop_events where recorded_at > now() - interval '1 day')
+$$;
+grant execute on function public.partner_touch(text), public.partner_now(), public.partner_day(), public.partner_settings(jsonb) to partner;
+delete from partner_app.day_cache;
+revoke partner_door, partner_ping from authenticator;
+drop role partner_door;
+drop role partner_ping;
+
+drop function public.partner_settings(jsonb), public.partner_day(), partner_app.rough_due(timestamptz, time, text);
+drop table partner_app.day_cache;
+alter table partner_app.link drop column rough_under_min, drop column rough_at, drop column tz;
+create or replace function partner_app.problems() returns setof text language sql stable security definer set search_path = '' as $$
+  select 'her login can read or write ' || c.oid::regclass from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where n.nspname in ('public', 'storage', 'graphql_public', 'radar', 'auth', 'partner_app') and c.relkind in ('r', 'p', 'v', 'm', 'f')
+     and has_schema_privilege('partner', n.oid, 'usage') and has_table_privilege('partner', c.oid, 'select, insert, update, delete')
+  union all
+  select 'her login can run ' || p.oid::regprocedure from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+   where n.nspname in ('public', 'storage', 'graphql_public', 'radar', 'partner_app') and p.prosecdef and has_schema_privilege('partner', n.oid, 'usage')
+     and has_function_privilege('partner', p.oid, 'execute') and p.oid not in ('public.partner_touch(text)'::regprocedure, 'public.partner_now()'::regprocedure)
+  union all
+  select 'five hearts reached him this week and no double tap came in, the health app may have lost the gesture'
+   where (select count(*) from partner_app.touches where delivered_at > now() - interval '7 days') >= 5
+     and not exists (select 1 from public.whoop_events where event_type = 'double_tap' and recorded_at > now() - interval '7 days')
+     and exists (select 1 from public.whoop_events where recorded_at > now() - interval '1 day')
+$$;
+revoke execute on function partner_app.problems() from public;
+
+drop trigger partner_tap_back on public.whoop_events;
+do $$ declare f text; begin for f in select fn from partner_app.closed loop execute format('grant execute on function %s to public', f); end loop; end $$;
+drop function public.partner_touch(text), public.partner_now(), public.partner_next_touch(), public.partner_touch_delivered(uuid), public.partner_pause(boolean), public.partner_stop();
+drop schema partner_app cascade;
+revoke partner from authenticator;
+drop role partner;
+
+notify pgrst, 'reload schema';
+commit;
