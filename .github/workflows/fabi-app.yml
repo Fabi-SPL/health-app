@@ -50,7 +50,7 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild build-for-testing -project Fabi.xcodeproj -scheme Fabi -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/dd \
-            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ARCHS=arm64 ONLY_ACTIVE_ARCH=NO > /tmp/build.log 2>&1 || { grep -E "error:" /tmp/build.log | sort -u | head -60; tail -5 /tmp/build.log; exit 1; }
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ARCHS=$(uname -m) ONLY_ACTIVE_ARCH=NO > /tmp/build.log 2>&1 || { grep -E "error:" /tmp/build.log | sort -u | head -60; tail -5 /tmp/build.log; exit 1; }
           grep -E "ios/Fabi/.*warning:" /tmp/build.log | sort -u | head -20 || true
           echo compiled
       - name: Phones
