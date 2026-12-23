@@ -73,6 +73,9 @@ final class AppModel {
     // What the drawing may claim. Without a connection nothing on screen counts as live.
     var state: HisState? { wire == .fine || now == nil || now?.state == .paused ? now?.state : .gone }
 
+    // He can switch single numbers off for her. The server leaves them out, the screens say why the place is empty.
+    func off(_ k: String) -> Bool { (now?.hidden ?? day?.hidden ?? []).contains(k) }
+
     func pulse(at d: Date) -> Double? {
         guard let now, let s = state, s == .awake || s == .asleep, let p = now.pulse else { return nil }
         if isSample {
@@ -99,7 +102,7 @@ final class AppModel {
         if sending { return ("On its way", false, false) }
         guard let s = now?.state else { return (wire == .loading ? "One moment" : "Tap his heart", false, true) }
         if s == .paused { return ("No hearts on his break", false, true) }
-        if let h = Words.heart(heart(at: d), state: s, pulseShown: pulse(at: d) != nil, at: moment(d)) { return (h.text, h.back, false) }
+        if let h = Words.heart(heart(at: d), state: s, pulseShown: pulse(at: d) != nil || off("pulse"), at: moment(d)) { return (h.text, h.back, false) }
         return ("Tap his heart", false, true)
     }
     // a small heart stays on the big one until his band is back or he is up

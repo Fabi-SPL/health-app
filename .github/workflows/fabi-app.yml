@@ -42,7 +42,10 @@ jobs:
       - name: Project
         working-directory: ios/Fabi
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
+          # the finished program, checked, because Homebrew builds it for nine minutes on an Intel Mac
+          curl -fsSL -m 120 -o /tmp/xg.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xg.zip" | shasum -a 256 -c -
+          unzip -qo /tmp/xg.zip -d /tmp/xg; export PATH="/tmp/xg/xcodegen/bin:$PATH"
           sed -i '' 's|"BUILD_DOOR_URL"|"http://127.0.0.1:7430"|' Shared/Door.swift
           xcodegen generate
       - name: Compile
@@ -139,7 +142,10 @@ jobs:
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
+          # the finished program, checked, because Homebrew builds it for nine minutes on an Intel Mac
+          curl -fsSL -m 120 -o /tmp/xg.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xg.zip" | shasum -a 256 -c -
+          unzip -qo /tmp/xg.zip -d /tmp/xg; export PATH="/tmp/xg/xcodegen/bin:$PATH"
           xcodegen generate
           sed -i '' "s|__TEAM_ID__|${APPLE_TEAM_ID}|" ExportOptions.plist
           xcodebuild archive -project Fabi.xcodeproj -scheme Fabi -destination 'generic/platform=iOS' -configuration Release -archivePath "$RUNNER_TEMP/Fabi.xcarchive" -derivedDataPath "$RUNNER_TEMP/dd" \

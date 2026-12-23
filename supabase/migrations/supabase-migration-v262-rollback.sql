@@ -2,6 +2,118 @@
 begin;
 set local lock_timeout = '2s';
 
+create or replace function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; h record; t partner_app.touches; bpm int; state text; seen timestamptz; beats jsonb;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  if l.paused_at is not null then state := 'paused';
+  else
+    select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
+    state := case when h.recorded_at is null or h.recorded_at < now() - interval '3 minutes' or coalesce(h.heart_rate, 0) = 0 then 'no_signal'
+                  when (partner_app.sleep_now(l.owner)).asleep then 'asleep' else 'awake' end;
+    if state = 'no_signal' then
+      select max(r.recorded_at) into seen from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '3 days' and r.heart_rate between 30 and 220;
+    elsif h.recorded_at > now() - interval '10 seconds' and h.heart_rate between 30 and 220
+       and exists (select 1 from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '30 seconds' and r.heart_rate <> h.heart_rate)
+    then bpm := h.heart_rate;
+      select jsonb_agg(jsonb_build_array(round(extract(epoch from r.recorded_at)::numeric, 1), r.heart_rate) order by r.recorded_at) into beats
+        from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '9 seconds' and r.heart_rate between 30 and 220 and r.source is distinct from 'whoop_ble_backfill';
+    end if;
+  end if;
+  return jsonb_build_object('at', round(extract(epoch from now())::numeric, 1), 'state', state, 'pulse', bpm, 'beats', beats, 'seen_at', seen, 'heart', case when t.id is null then null else jsonb_build_object('kind', t.kind, 'sent_at', t.sent_at,
+    'state', case when t.answered_at is not null then 'tapped_back' when t.delivered_at is not null then 'delivered' when t.sent_at < now() - interval '12 hours' then 'missed' else 'waiting' end, 'delivered_at', t.delivered_at, 'tapped_back_at', t.answered_at) end);
+end $$;
+
+create or replace function public.partner_day() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; o uuid; hr int := extract(hour from now() at time zone 'Europe/Berlin'); d date := (now() at time zone 'Europe/Berlin')::date; j jsonb; n public.health_metrics; w public.smart_wake_sessions;
+  parts jsonb; live jsonb; sleeping boolean; plan jsonb; day0 timestamptz; usual jsonb; hs boolean;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  if l.paused_at is not null then return jsonb_build_object('state', 'paused', 'since', l.paused_at); end if;
+  o := l.owner;
+  select c.day into j from partner_app.day_cache c where c.owner = o and c.made_at > now() - interval '3 minutes';
+  if found then return j; end if;
+  select s.asleep into sleeping from partner_app.sleep_now(o) s;
+  select exists (select 1 from public.health_metrics h where h.user_id = o and h.metric_date = d and h.sleep_end is not null) into hs;
+  if hr < 12 and not sleeping and not hs then d := d - 1; end if;
+  select * into n from public.health_metrics h where h.user_id = o and h.metric_date = d and h.sleep_start is not null and h.sleep_end is not null and h.night_data = 'complete';
+  if n.metric_date is not null then
+    select jsonb_agg(jsonb_build_array(x->>'stage', (x->>'mins')::int) order by x->>'start_at') into parts
+      from public.sleep_stage_segments_cache c, jsonb_array_elements(c.segments) x where c.user_id = o and c.metric_date = d;
+  end if;
+  select * into w from public.smart_wake_sessions s where s.user_id = o and s.status in ('armed', 'asleep', 'ready') and s.armed_at > now() - interval '20 hours' order by s.armed_at desc limit 1;
+  if sleeping then
+    if hr >= 19 or hr < 12 then begin live := partner_app.night_so_far(o); exception when others then live := null; end; end if;
+    live := coalesce(live, jsonb_build_object('from', case when w.sleep_onset_at > now() - interval '14 hours' then w.sleep_onset_at end, 'settled', false));
+    if live->>'from' is not null then live := live || jsonb_build_object('pulse', partner_app.pulse_line(o, (live->>'from')::timestamptz, now(), 5)); end if;
+  else
+    begin plan := public.plan_tonight_auto(o); exception when others then plan := null; end;
+  end if;
+  day0 := coalesce(n.sleep_end, (select max(h.sleep_end) from public.health_metrics h where h.user_id = o and h.metric_date = d), (d::timestamp + interval '6 hours') at time zone 'Europe/Berlin');
+  select jsonb_build_object('hrv', percentile_cont(array[.2, .8]) within group (order by h.hrv_avg), 'rest', percentile_cont(array[.2, .8]) within group (order by h.resting_hr),
+      'breath', percentile_cont(array[.2, .8]) within group (order by h.respiratory_rate), 'sleep_min', percentile_cont(array[.2, .8]) within group (order by h.deep_sleep_min + h.light_sleep_min + h.rem_sleep_min)) into usual
+    from (select * from public.health_metrics x where x.user_id = o and x.metric_date < d and x.night_data = 'complete' and coalesce(x.excluded, false) = false order by x.metric_date desc limit 60) h having count(*) >= 14;
+  j := jsonb_build_object('state', 'on', 'his_tz', 'Europe/Berlin', 'made_at', now(), 'day', d, 'asleep', sleeping,
+    'night', case when n.metric_date is null then null else jsonb_build_object('from', n.sleep_start, 'to', n.sleep_end, 'asleep_min', n.deep_sleep_min + n.light_sleep_min + n.rem_sleep_min, 'deep', n.deep_sleep_min, 'light', n.light_sleep_min, 'dreaming', n.rem_sleep_min,
+      'awake', n.awake_min, 'parts', parts, 'score', round(n.sleep_score), 'need_min', (select round(s.target_h * 60)::int from public.compute_sleep_need(o, d) s), 'pulse', partner_app.pulse_line(o, n.sleep_start, n.sleep_end, 5)) end,
+    'live', live, 'asleep_since', live->'from',
+    'recovery', case when n.recovery_score is null then null else jsonb_build_object('score', round(n.recovery_score), 'hrv', round(n.hrv_avg), 'rest', n.resting_hr, 'breath', n.respiratory_rate, 'usual', usual) end,
+    'pulse_day', case when not sleeping then partner_app.pulse_line(o, day0, now(), 8) end,
+    'tonight', jsonb_build_object('bed_by', plan->'target_bedtime', 'sleep_min', round((plan->>'target_sleep_h')::numeric * 60)::int, 'alarm', case when w.id is not null then 'armed' when hr between 12 and 19 then 'later' else 'off' end, 'alarm_at', w.target_wake_at),
+    'energy', public.body_battery_now(o),
+    'energy_day', (select jsonb_agg(jsonb_build_array(extract(epoch from b.at)::bigint, b.value) order by b.at) from (select e.at, e.value, row_number() over (order by e.at desc) k from
+        (select * from public.body_battery_series(o, d) union all select * from public.body_battery_series(o, d + 1) where d < (now() at time zone 'Europe/Berlin')::date) e where sleeping or e.at >= day0) b where b.k % 4 = 1),
+    'strain', (select jsonb_build_object('score', h.strain_score, 'physical', h.strain_physical, 'stress', h.strain_stress, 'autonomic', h.strain_autonomic) from public.health_metrics h where h.user_id = o and h.metric_date = d and h.strain_score is not null),
+    'week', (select jsonb_agg(jsonb_build_object('day', g::date, 'asleep_min', case when h.night_data = 'complete' then h.deep_sleep_min + h.light_sleep_min + h.rem_sleep_min end, 'from', case when h.night_data = 'complete' then h.sleep_start end, 'to', case when h.night_data = 'complete' then h.sleep_end end, 'strain', h.strain_score) order by g)
+             from generate_series(d - 6, d, interval '1 day') g left join public.health_metrics h on h.user_id = o and h.metric_date = g::date));
+  insert into partner_app.day_cache values (o, now(), j) on conflict (owner) do update set made_at = excluded.made_at, day = excluded.day;
+  return j;
+end $$;
+
+create or replace function public.partner_pings_due() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; h record; r timestamptz; loc timestamp := now() at time zone 'Europe/Berlin'; nd date;
+begin
+  for l in select * from partner_app.link where revoked_at is null and paused_at is null loop
+    nd := (loc + interval '5 hours')::date;
+    if l.ping_asleep and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
+      insert into partner_app.pings (partner, kind, night) values (l.partner, 'asleep', nd) on conflict do nothing;
+    end if;
+    if l.ping_rough then
+      for h in select m.metric_date, m.sleep_end, m.deep_sleep_min + m.light_sleep_min + m.rem_sleep_min mins from public.health_metrics m where m.user_id = l.owner and m.metric_date >= loc::date - 1 and m.night_data = 'complete' and m.sleep_end is not null
+          and coalesce(m.excluded, false) = false and not exists (select 1 from partner_app.pings p where p.partner = l.partner and p.kind = 'rough' and p.night = m.metric_date) loop
+        r := greatest(partner_app.rough_due(h.sleep_end, l.rough_at, l.tz), h.sleep_end + interval '30 minutes');
+        if h.mins < l.rough_under_min and now() between r and r + interval '2 hours' and not (partner_app.sleep_now(l.owner)).asleep then
+          insert into partner_app.pings (partner, kind, night) values (l.partner, 'rough', h.metric_date) on conflict do nothing;
+        end if;
+      end loop;
+    end if;
+  end loop;
+  update partner_app.pings set done_at = now(), outcome = 'expired' where done_at is null and created_at < now() - case kind when 'back' then interval '10 minutes' when 'asleep' then interval '30 minutes' else interval '2 hours' end;
+  delete from partner_app.pings where created_at < now() - interval '30 days';
+  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner and k.revoked_at is null and k.paused_at is null
+    left join partner_app.devices d on d.partner = p.partner where p.done_at is null), '[]');
+end $$;
+
+create or replace function public.partner_settings(p jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link;
+begin
+  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  if p ? 'tz' and not exists (select 1 from pg_catalog.pg_timezone_names where name = p->>'tz') then raise exception 'unknown time zone' using errcode = '22023'; end if;
+  update partner_app.link set
+    ping_asleep = coalesce((p->>'asleep')::boolean, ping_asleep), ping_rough = coalesce((p->>'rough')::boolean, ping_rough), ping_back = coalesce((p->>'back')::boolean, ping_back),
+    rough_under_min = coalesce((p->>'rough_under_min')::int, rough_under_min), rough_at = case when p ? 'rough_at' then (p->>'rough_at')::time else rough_at end, tz = coalesce(p->>'tz', tz)
+  where partner = l.partner returning * into l;
+  return (with t as (select h.deep_sleep_min + h.light_sleep_min + h.rem_sleep_min m from public.health_metrics h where h.user_id = l.owner and h.night_data = 'complete' and coalesce(h.excluded, false) = false order by h.metric_date desc limit 90)
+    select jsonb_build_object('asleep', l.ping_asleep, 'rough', l.ping_rough, 'back', l.ping_back, 'rough_under_min', l.rough_under_min, 'rough_at', to_char(l.rough_at, 'HH24:MI'), 'tz', l.tz,
+    'often', (select jsonb_object_agg(v::text, round(30.0 * (select count(*) from t where t.m < v) / (select count(*) from t), 1)) from unnest(array[360, 390, 420]) v where (select count(*) from t) >= 20)));
+end $$;
+drop function partner_app.cut(jsonb, text[]);
+alter table partner_app.link drop column hidden;
+
 create or replace function public.partner_settings(p jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link;
 begin

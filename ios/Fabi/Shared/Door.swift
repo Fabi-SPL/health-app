@@ -53,6 +53,7 @@ struct Now: Decodable, Equatable {
     var seenAt: Date?
     var heart: Heart?
     var answer: String?        // only after a tap: waiting, too_soon, paused
+    var hidden: [String]?      // what he keeps to himself
 }
 
 struct PulseLine: Decodable, Equatable { var points: [Dot]; var avg: Double; var high: Dot; var low: Dot }
@@ -73,7 +74,7 @@ struct Night: Decodable, Equatable {
 }
 
 struct Usual: Decodable, Equatable { var hrv: [Double]?; var rest: [Double]?; var breath: [Double]?; var sleepMin: [Double]? }
-struct Recovery: Decodable, Equatable { var score: Double; var hrv: Double?; var rest: Double?; var breath: Double?; var usual: Usual? }
+struct Recovery: Decodable, Equatable { var score: Double?; var hrv: Double?; var rest: Double?; var breath: Double?; var usual: Usual? }
 struct Tonight: Decodable, Equatable { var bedBy: Date?; var sleepMin: Double?; var alarm: String?; var alarmAt: Date? }
 struct Strain: Decodable, Equatable { var score: Double; var physical: Double?; var stress: Double?; var autonomic: Double? }
 struct WeekDay: Decodable, Equatable { var day: String; var asleepMin: Double?; var from: Date?; var to: Date?; var strain: Double? }
@@ -93,6 +94,7 @@ struct Day: Decodable, Equatable {
     var energyDay: [Dot]?
     var strain: Strain?
     var week: [WeekDay]?
+    var hidden: [String]?
 }
 
 struct Pings: Decodable, Equatable {

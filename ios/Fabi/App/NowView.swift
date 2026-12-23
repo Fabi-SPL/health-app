@@ -92,11 +92,11 @@ struct NowView: View {
     // ---------- three rings
     private var rings: some View {
         let day = m.day, asleep = m.state == .asleep, on = m.state == .awake || asleep, n = asleep ? day?.live : day?.night
-        let none = m.state == .paused ? "Paused" : day == nil ? "One moment" : "No signal"
+        let kept = "Private", none = m.state == .paused ? "Paused" : day == nil ? "One moment" : "No signal"
         return HStack(alignment: .top, spacing: 0) {
-            ring(.sleep, "Sleep", m.state == .paused ? nil : n?.asleepMin.map { $0 / Words.need(n) }, Look.purple, m.state == .paused ? nil : n?.asleepMin.map { Words.colon($0) }, m.state == .paused || day == nil ? none : n?.asleepMin == nil ? (asleep ? "Just fell asleep" : "Not in yet") : asleep ? "So far" : Words.sleep(n))
-            ring(.day, "Energy", on ? day?.energy.map { $0 / 100 } : nil, Look.energy(day?.energy ?? 0, asleep: asleep), on ? day?.energy.map { "\(Int($0))" } : nil, on ? day?.energy.map { Words.energy($0, asleep: asleep) } ?? (day == nil ? none : "Not in yet") : none)
-            ring(.day, "Strain", on ? day?.strain.map { $0.score / 21 } : nil, Look.orange, on ? day?.strain.map { String(format: "%.1f", $0.score) } : nil, on ? day?.strain.map { Words.strain($0.score, asleep: asleep) } ?? (day == nil ? none : "Not in yet") : none)
+            ring(.sleep, "Sleep", m.state == .paused ? nil : n?.asleepMin.map { $0 / Words.need(n) }, Look.purple, m.state == .paused ? nil : n?.asleepMin.map { Words.colon($0) }, m.state == .paused || day == nil ? none : m.off("sleep") ? kept : n?.asleepMin == nil ? (asleep ? "Just fell asleep" : "Not in yet") : asleep ? "So far" : Words.sleep(n))
+            ring(.day, "Energy", on ? day?.energy.map { $0 / 100 } : nil, Look.energy(day?.energy ?? 0, asleep: asleep), on ? day?.energy.map { "\(Int($0))" } : nil, on ? day?.energy.map { Words.energy($0, asleep: asleep) } ?? (day == nil ? none : m.off("energy") ? kept : "Not in yet") : none)
+            ring(.day, "Strain", on ? day?.strain.map { $0.score / 21 } : nil, Look.orange, on ? day?.strain.map { String(format: "%.1f", $0.score) } : nil, on ? day?.strain.map { Words.strain($0.score, asleep: asleep) } ?? (day == nil ? none : m.off("strain") ? kept : "Not in yet") : none)
         }
     }
     private func ring(_ to: AppModel.Tab, _ name: String, _ share: Double?, _ c: Color, _ text: String?, _ word: String) -> some View {
@@ -126,13 +126,13 @@ struct NowView: View {
 
     // ---------- recovery
     @ViewBuilder private func recovery(_ day: Day) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Head("Recovery")
+        if !["recovery", "hrv", "rest", "breath"].allSatisfy({ m.off($0) }) { VStack(alignment: .leading, spacing: 0) {
+            Head(m.off("recovery") ? "His body" : "Recovery")
             if let r = day.recovery {
-                HStack(spacing: 18) {
-                    Ring(share: r.score / 100, color: Look.recovery(r.score), text: "\(Int(r.score))", size: 92, font: 27)
-                    VStack(alignment: .leading, spacing: 2) { Text(Words.recovery(r.score)).type(19, .bold, Look.recovery(r.score)); Text("High HRV and a low resting pulse mean he is rested.").type(15, .regular, sub).fixedSize(horizontal: false, vertical: true) }
-                }.padding(.top, 14)
+                if let s = r.score { HStack(spacing: 18) {
+                    Ring(share: s / 100, color: Look.recovery(s), text: "\(Int(s))", size: 92, font: 27)
+                    VStack(alignment: .leading, spacing: 2) { Text(Words.recovery(s)).type(19, .bold, Look.recovery(s)); Text("High HRV and a low resting pulse mean he is rested.").type(15, .regular, sub).fixedSize(horizontal: false, vertical: true) }
+                }.padding(.top, 14) }
                 if let v = r.hrv { Fact(name: "HRV", value: v, text: "\(Int(v)) ms", range: r.usual?.hrv, show: { "\(Int($0.rounded()))" }, more: true, sub: sub) }
                 if let v = r.rest { Fact(name: "Resting pulse", value: v, text: "\(Int(v)) bpm", range: r.usual?.rest, show: { "\(Int($0.rounded()))" }, more: false, sub: sub) }
                 if let v = day.night?.asleepMin { Fact(name: "Sleep", value: v, text: Words.dur(v), range: r.usual?.sleepMin, show: { Words.dur($0) }, more: true, sub: sub) }
@@ -144,7 +144,7 @@ struct NowView: View {
                     VStack(alignment: .leading, spacing: 2) { Text(night ? "Counted in the morning" : "Not in yet").type(19, .bold); Text(night ? "From tonight's sleep, HRV and resting pulse." : "It comes a little after he gets up.").type(15, .regular, sub).fixedSize(horizontal: false, vertical: true) }
                 }.padding(.top, 14)
             }
-        }
+        } }
     }
 
     // ---------- tonight

@@ -106,5 +106,15 @@ final class ScreensTests: XCTestCase {
     func testNothingYet() { signIn("NONIGHT001"); reads("line", "Awake"); reads("ring-Sleep", "Not in yet"); shot("no-night-now"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["no-night"].waitForExistence(timeout: 5)); shot("no-night-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("no-night-day") }
     func testEarlyNight() { signIn("NIGHT00001"); reads("line", "Asleep since"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.staticTexts["Stages come later in the night."].waitForExistence(timeout: 6)); shot("early-night") }
     func testBandOff() { signIn("GONE000001"); reads("line", "Last seen"); app.buttons["heart"].tap(); reads("felt", "He gets it when he's back"); shot("gone") }
+    // he switched numbers off for her: every place says so, the heart still goes out
+    func testAllPrivate() {
+        signIn("HIDDEN0001"); reads("line", "Awake"); reads("ring-Sleep", "Private"); reads("ring-Strain", "Private"); reads("felt", "Tap his heart"); shot("private-now")
+        app.buttons["heart"].tap(); reads("felt", "His wrist buzzed", 10)
+        app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["empty"].waitForExistence(timeout: 6)); shot("private-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("private-day")
+    }
+    func testSomePrivate() {
+        signIn("HIDDEN0002"); reads("ring-Sleep", "7:29", 10); reads("ring-Strain", "Private"); app.swipeUp(); Thread.sleep(forTimeInterval: 0.8); shot("some-now")
+        app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-day")
+    }
     func testPulseComingBack() { signIn("COMING0001"); reads("felt", "His pulse is coming back"); shot("coming-back") }
 }

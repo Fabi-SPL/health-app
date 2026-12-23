@@ -9,8 +9,9 @@ struct DayView: View {
         Page(room: room, tab: .day) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Day").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityAddTraits(.isHeader)
-                if let day = m.day, day.state == "on", m.state != .paused {
+                if m.day?.state == "on", m.state != .paused, m.off("strain"), m.off("energy") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on", m.state != .paused {
                     let s = m.state == .gone ? nil : day.strain
+                    if !m.off("strain") {
                     Gauge270(value: s?.score).frame(width: min(room.w * 0.66, 280)).frame(maxWidth: .infinity).padding(.top, 20)
                         .accessibilityElement(children: .ignore).accessibilityLabel(s.map { String(format: "Strain %.1f of 21", $0.score) } ?? "Strain, no number")
                     scale(s?.score).padding(.top, 10)
@@ -20,10 +21,11 @@ struct DayView: View {
                         part("Stress", "tension", s?.stress, Look.pink)
                         part("Autonomic", "nerves", s?.autonomic, Look.teal)
                     }.padding(.top, 24)
+                    }
                     VStack(alignment: .leading, spacing: 36) {
                         energy(day)
-                        week(day)
-                    }.padding(.top, 36).id("mid")
+                        if !m.off("strain") { week(day) }
+                    }.padding(.top, m.off("strain") ? 24 : 36).id("mid")
                 } else { Quiet(room: room) }
             }.padding(.top, room.top + 12).padding(.horizontal, 20)
         }

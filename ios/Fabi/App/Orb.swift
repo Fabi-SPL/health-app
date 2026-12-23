@@ -59,14 +59,14 @@ struct Orb: View {
         TimelineView(.animation(minimumInterval: calm ? 0.5 : 1 / 30)) { tl in
             let d = tl.date, p = m.pulse(at: d), phase = calm ? 0 : beat.step(d, p), color = Look.orb(m.state)
             ZStack {
-                Wave(phase: phase, color: m.state == .asleep ? Color(0xB184B8) : color, flat: p == nil).frame(height: 76).offset(y: -4)
+                Wave(phase: phase, color: m.state == .asleep ? Color(0xB184B8) : color, flat: p == nil).frame(height: 76).offset(y: -4).opacity(m.off("pulse") ? 0 : 1)
                 rings(d)
                 Circle().fill(Look.nowBack).frame(width: size + 22, height: size + 22)
                 Button { m.tap() } label: {
                     ZStack {
                         Circle().fill(color)
                         ZStack {
-                            HeartShape().fill(.white.opacity(p == nil ? 0.45 : 1)).frame(width: size * 0.74, height: size * 0.74)
+                            HeartShape().fill(.white.opacity(p == nil && !m.off("pulse") ? 0.45 : 1)).frame(width: size * 0.74, height: size * 0.74)
                             if let p { Text("\(Int(p.rounded()))").font(.system(size: size * 0.265, weight: .heavy)).monospacedDigit().tracking(-size * 0.006).foregroundStyle(m.state == .asleep ? Color(0x4B2B4E) : Color(0xD3243F)).offset(y: -size * 0.033) }
                         }.scaleEffect(p == nil ? 1 : Self.swell(phase))
                     }
