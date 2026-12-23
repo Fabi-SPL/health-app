@@ -71,10 +71,10 @@ struct RootView: View {
 struct Pages: View {
     @Environment(AppModel.self) private var m
     let room: Room
+    @State private var at: AppModel.Tab? = .now
 
     var body: some View {
         @Bindable var m = m
-        let at = Binding<AppModel.Tab?>(get: { m.tab }, set: { if let t = $0, t != m.tab { m.tab = t } })
         ScrollView(.horizontal) {
             HStack(spacing: 0) {
                 NowView(room: room).frame(width: room.w, height: room.h).id(AppModel.Tab.now)
@@ -82,8 +82,12 @@ struct Pages: View {
                 DayView(room: room).frame(width: room.w, height: room.h).id(AppModel.Tab.day)
             }.scrollTargetLayout()
         }
-        .scrollTargetBehavior(.paging).scrollPosition(id: at).scrollIndicators(.hidden)
+        .scrollTargetBehavior(.paging).scrollPosition(id: $at).scrollIndicators(.hidden)
         .frame(width: room.w, height: room.h)
+        .onChange(of: at) { if let at, at != m.tab { m.tab = at } }
+        .onChange(of: m.tab) { if at != m.tab { withAnimation(.snappy(duration: 0.34)) { at = m.tab } } }
+        // a ping or the widget opens the app on Sleep. The pages only move there once they are laid out
+        .task { if at != m.tab { at = m.tab } }
         .overlay(alignment: .bottom) { TabBar(room: room) }
         .sheet(isPresented: $m.settingsOpen) { SettingsView(room: room) }
         .sensoryFeedback(.selection, trigger: m.tab)
@@ -102,7 +106,7 @@ struct TabBar: View {
     var body: some View {
         HStack(spacing: 0) {
             ForEach(AppModel.Tab.allCases, id: \.self) { t in
-                Button { withAnimation(.snappy(duration: 0.34)) { m.tab = t } } label: {
+                Button { m.tab = t } label: {
                     VStack(spacing: 2) {
                         Group {
                             switch t {
@@ -126,7 +130,7 @@ struct TabBar: View {
     }
 }
 
-// One scrolling page, with the clock strip of the phone kept clean and the settings button on top
+// One scrolling page, with the clock strip of the phone kept clean. The settings button scrolls away with it
 struct Page<Inside: View>: View {
     @Environment(AppModel.self) private var m
     let room: Room, tab: AppModel.Tab
@@ -134,8 +138,11 @@ struct Page<Inside: View>: View {
     var body: some View {
         ScrollViewReader { r in
             ScrollView {
-                VStack(spacing: 0) { inside; Color.clear.frame(height: 1).id("end") }
-                    .padding(.bottom, room.bottom + 71).frame(width: room.w)
+                VStack(spacing: 0) { inside; Color.clear.frame(height: room.bottom + 72).id("end") }.frame(width: room.w)
+                    .overlay(alignment: .topTrailing) {
+                        Button { m.settingsOpen = true } label: { Image(systemName: "slider.horizontal.3").font(.system(size: 20, weight: .medium)).foregroundStyle(Look.soft).frame(width: 48, height: 48).contentShape(Rectangle()) }
+                            .accessibilityLabel("Settings").accessibilityIdentifier("settings").padding(.top, room.top + (room.tight ? 4 : 10)).padding(.trailing, 12)
+                    }
             }
             .scrollIndicators(.hidden)
             #if DEBUG
@@ -149,9 +156,5 @@ struct Page<Inside: View>: View {
         }
         .background(tab.back)
         .overlay(alignment: .top) { tab.back.frame(height: room.top) }
-        .overlay(alignment: .topTrailing) {
-            Button { m.settingsOpen = true } label: { Image(systemName: "slider.horizontal.3").font(.system(size: 20, weight: .medium)).foregroundStyle(Look.soft).frame(width: 48, height: 48).contentShape(Rectangle()) }
-                .accessibilityLabel("Settings").accessibilityIdentifier("settings").padding(.top, room.top + (room.tight ? 4 : 10)).padding(.trailing, 12)
-        }
     }
 }

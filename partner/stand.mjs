@@ -29,9 +29,9 @@ const dayOf = p => {
 const answer = ({ p_key, p_what, p_args = {} }) => {
   if (p_what === 'sign_in') { const kind = CODES[p_args.code]; if (!kind) return { error: 'code' }; const key = randomBytes(32).toString('hex'); phones.set(key, { kind, t0: Date.now(), pings: copy(S.pings) }); return { key } }
   const p = phones.get(p_key), e = p && (Date.now() - p.t0) / 1000
-  if (!p || (p.kind === 'out' && e > 9)) return { error: 'signed_out' }
-  if (p.kind === 'stop' && e > 9) return { error: 'stopped' }
-  if (p.kind === 'down' && e > 9) return null
+  if (!p || (p.kind === 'out' && e > 25)) return { error: 'signed_out' }
+  if (p.kind === 'stop' && e > 25) return { error: 'stopped' }
+  if (p.kind === 'down' && e > 25) return null
   if (p_what === 'now') return now(p)
   if (p_what === 'day') return dayOf(p)
   if (p_what === 'touch') { const n = now(p); if (p.kind === 'pause') return { ...n, answer: 'paused' }; if (p.tap && n.at - p.tap.at < 20) return { ...n, answer: 'too_soon' }; p.tap = { kind: p_args.kind, at: n.at }; return { ...now(p), answer: 'waiting' } }

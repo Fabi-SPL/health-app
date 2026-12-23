@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Fabi
 
@@ -82,5 +83,24 @@ final class WordsTests: XCTestCase {
     func testTone() {
         let s = Samples.all!.days
         for d in s { for t in [Words.one(d.now, d.day), Words.line(d.now, d.day, at: Date(timeIntervalSince1970: d.now.at))] + Words.widget(d.now, d.day, at: Date(timeIntervalSince1970: d.now.at)).lines { XCTAssertFalse(t.contains("—") || t.contains("--") || t.contains("nil") || t.isEmpty, t) } }
+    }
+
+    // the widget in both sizes, drawn to pictures and looked at beside the prototype
+    @MainActor func testWidgetPictures() throws {
+        let all: [(String, [String], Color)] = [("Good day", ["Slept 7h 29m", "Recovery 72"], Look.heart), ("Asleep", ["Since 00:41", "his time"], Look.orb(.asleep)), ("No signal", ["Last seen Tue 23:59", "his time"], Look.orb(.gone)), ("Sharing is off", ["He stopped it", "for now"], Color(0x3E3338))]
+        let sheet = VStack(spacing: 14) {
+            ForEach(all.indices, id: \.self) { i in
+                HStack(spacing: 14) {
+                    ForEach([148.0, 321, 170, 364], id: \.self) { w in
+                        WidgetFace(title: all[i].0, lines: all[i].1, color: all[i].2, wide: w > 200).padding(16).frame(width: w, height: w == 148 || w == 321 ? 148 : 170).background(Color(0x1B0D12), in: .rect(cornerRadius: 24))
+                    }
+                }
+            }
+        }.padding(20).background(Color(0x55688F)).environment(\.colorScheme, .dark)
+        let r = ImageRenderer(content: sheet); r.scale = 2
+        let png = try XCTUnwrap(r.uiImage?.pngData())
+        try? FileManager.default.createDirectory(atPath: "/tmp/shots", withIntermediateDirectories: true)
+        try? png.write(to: URL(fileURLWithPath: "/tmp/shots/widget.png"))
+        XCTAssertGreaterThan(png.count, 20000)
     }
 }

@@ -134,7 +134,7 @@ struct SettingsView: View {
     private var foot: some View {
         VStack(spacing: 0) {
             if m.isSample {
-                Text("These are sample days, not his real ones.").type(14, .regular, Color(0xA38C93)).padding(.bottom, 14)
+                Text("These are sample days, not his real ones.").type(14, .regular, Color(0xA38C93)).padding(.top, 16)
                 wide("Enter your code", "enter-code") { m.endSample() }
             } else {
                 wide("What this app sees", "privacy") { if let u = URL(string: Door.address + "/privacy") { openURL(u) } }

@@ -68,11 +68,18 @@ jobs:
           mkdir -p /tmp/shots
           # one at a time, an Intel Mac chokes on two
           printf '%s\n' 'xcrun simctl boot $1; perl -e "alarm 780; exec @ARGV" xcrun simctl bootstatus $1 | tail -4; xcrun simctl status_bar $1 override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3' > /tmp/wake.sh
+      - name: Which tests
+        if: startsWith(github.ref, 'refs/heads/')
+        # a line "only: testSampleTap testStopped" in the message of a branch commit runs just those on the tall phone
+        run: |
+          O=$(git log -1 --format=%B | sed -n 's/^only: //p' | tr -cd 'A-Za-z0-9 ')
+          for T in $O; do A="$A -only-testing:FabiUITests/ScreensTests/$T"; done
+          echo "ONLY=$A" >> "$GITHUB_ENV"
       - name: Tests, tall phone
         working-directory: ios/Fabi
         run: |
-          date; sh /tmp/wake.sh $TALL; date
-          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$TALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO > /tmp/tall.log 2>&1; R=$?
+          R=0; date; sh /tmp/wake.sh $TALL; date
+          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$TALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO $ONLY > /tmp/tall.log 2>&1 || R=$?
           grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tall.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
           exit $R
       - name: A ping on the lock screen
@@ -80,14 +87,14 @@ jobs:
         continue-on-error: true
         run: |
           for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $TALL com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $TALL screenshot /tmp/shots/ping-$K.png; done
-          xcrun simctl shutdown $TALL
+          xcrun simctl shutdown $TALL || true
       - name: Tests, small phone
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.ONLY == '' }}
         working-directory: ios/Fabi
         run: |
-          xcrun simctl shutdown $SMALL 2>/dev/null; sh /tmp/wake.sh $SMALL; date
+          R=0; xcrun simctl shutdown $SMALL 2>/dev/null || true; sh /tmp/wake.sh $SMALL; date
           xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$SMALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO \
-            -only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay > /tmp/small.log 2>&1; R=$?
+            -only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay > /tmp/small.log 2>&1 || R=$?
           grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/small.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -40
           exit $R
       - uses: actions/upload-artifact@v4

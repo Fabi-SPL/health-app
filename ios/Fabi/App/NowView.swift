@@ -100,7 +100,7 @@ struct NowView: View {
         }
     }
     private func ring(_ to: AppModel.Tab, _ name: String, _ share: Double?, _ c: Color, _ text: String?, _ word: String) -> some View {
-        Button { withAnimation(.snappy(duration: 0.34)) { m.tab = to } } label: {
+        Button { m.tab = to } label: {
             VStack(spacing: 0) {
                 Ring(share: text == nil ? nil : share, color: c, text: text ?? "–", size: room.ring, font: room.tight ? 20 : 23)
                 Text(name).type(16, .semibold).row(20).padding(.top, room.tight ? 4 : 7)

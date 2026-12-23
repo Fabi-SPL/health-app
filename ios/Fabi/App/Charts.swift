@@ -111,7 +111,7 @@ struct WeekBars: View {
                 let d = days[i]
                 Button { pick = i } label: {
                     VStack(spacing: 0) {
-                        Text(d.text).type(16, .bold).fixedSize().opacity(on == i ? 1 : 0).frame(maxWidth: .infinity, alignment: i == 0 ? .leading : i == days.count - 1 ? .trailing : .center).frame(width: 40, height: 28).padding(.bottom, 6)
+                        Text(d.text).type(16, .bold).fixedSize().opacity(on == i ? 1 : 0).frame(minWidth: 0, maxWidth: .infinity, alignment: i == 0 ? .leading : i == days.count - 1 ? .trailing : .center).frame(height: 28).padding(.horizontal, 6).padding(.bottom, 6)
                         VStack(spacing: 0) {
                             Spacer(minLength: 0)
                             RoundedRectangle(cornerRadius: 8).fill(on == i ? hot : dim).frame(height: max(4, min(1, (d.value ?? 0) / top) * 104))

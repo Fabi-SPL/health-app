@@ -8,7 +8,7 @@ struct DayView: View {
     var body: some View {
         Page(room: room, tab: .day) {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Day").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityAddTraits(.isHeader)
+                Text("Day").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityIdentifier("title-day").accessibilityAddTraits(.isHeader)
                 if m.day?.state == "on", m.state != .paused, m.off("strain"), m.off("energy") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on", m.state != .paused {
                     let s = m.state == .gone ? nil : day.strain
                     if !m.off("strain") {

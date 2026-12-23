@@ -37,6 +37,7 @@ final class ScreensTests: XCTestCase {
                     XCTAssertTrue(app.buttons["tab-Now"].waitForExistence(timeout: 10))
                     Thread.sleep(forTimeInterval: s.isEmpty ? 0.6 : 1.2)
                     shot("\(d)-\(t)\(s.isEmpty ? "" : "-" + s)")
+                    if s.isEmpty { XCTAssertTrue(t == "now" ? app.buttons["heart"].isHittable : app.staticTexts["title-" + t].isHittable, "opens on \(t)") }
                 }
             }
         }
@@ -97,12 +98,12 @@ final class ScreensTests: XCTestCase {
     }
     func testStopped() {
         signIn("STOPPED001"); reads("line", "Up since"); shot("before-stop")
-        XCTAssertTrue(app.buttons["new-code"].waitForExistence(timeout: 20)); shot("stopped")
+        XCTAssertTrue(app.buttons["new-code"].waitForExistence(timeout: 50)); shot("stopped")
         XCTAssertFalse(app.buttons["heart"].exists)
     }
-    func testSignedOutElsewhere() { signIn("SIGNOUT001"); reads("code-note", "signed out", 20); shot("signed-out") }
+    func testSignedOutElsewhere() { signIn("SIGNOUT001"); reads("code-note", "signed out", 50); shot("signed-out") }
     func testPaused() { signIn("PAUSED0001"); reads("line", "On a break"); app.buttons["heart"].tap(); reads("felt", "Not while he's on a break"); app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("live-paused") }
-    func testServerDown() { signIn("DOWN000001"); reads("line", "Up since"); reads("line", "No answer right now", 25); shot("down"); app.buttons["heart"].tap(); reads("felt", "That did not go out"); shot("down-tap") }
+    func testServerDown() { signIn("DOWN000001"); reads("line", "Up since"); reads("line", "No answer right now", 60); shot("down"); app.buttons["heart"].tap(); reads("felt", "That did not go out"); shot("down-tap") }
     func testNothingYet() { signIn("NONIGHT001"); reads("line", "Awake"); reads("ring-Sleep", "Not in yet"); shot("no-night-now"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["no-night"].waitForExistence(timeout: 5)); shot("no-night-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("no-night-day") }
     func testEarlyNight() { signIn("NIGHT00001"); reads("line", "Asleep since"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.staticTexts["Stages come later in the night."].waitForExistence(timeout: 6)); shot("early-night") }
     func testBandOff() { signIn("GONE000001"); reads("line", "Last seen"); app.buttons["heart"].tap(); reads("felt", "He gets it when he's back"); shot("gone") }

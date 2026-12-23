@@ -82,6 +82,6 @@ struct StoppedView: View {
             Text("Nothing of his is on this phone. If he starts again, he sends you a new code.").type(17, .regular, Look.soft).multilineTextAlignment(.center).padding(.top, 8)
             Spacer()
             MainButton("I have a new code") { m.signOut() }.accessibilityIdentifier("new-code")
-        }.padding(.horizontal, 24).padding(.top, room.top).padding(.bottom, room.bottom + 24).frame(width: room.w, height: room.h).background(Look.nowBack).accessibilityIdentifier("stopped")
+        }.padding(.horizontal, 24).padding(.top, room.top).padding(.bottom, room.bottom + 24).frame(width: room.w, height: room.h).background(Look.nowBack)
     }
 }
