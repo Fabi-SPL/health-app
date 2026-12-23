@@ -31,7 +31,7 @@ concurrency:
 jobs:
   check:
     runs-on: ${{ vars.FABI_RUNNER || 'macos-26' }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Latest Xcode
@@ -57,35 +57,39 @@ jobs:
           grep -E "ios/Fabi/.*warning:" /tmp/build.log | sort -u | head -20 || true
           echo compiled
       - name: Phones
+        timeout-minutes: 3
         run: |
-          RT=$(xcrun simctl list runtimes -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).runtimes.filter(r=>r.isAvailable&&r.platform==="iOS").sort((a,b)=>a.version.localeCompare(b.version,undefined,{numeric:true})).at(-1).identifier))')
-          echo "runtime $RT"
-          A=$(xcrun simctl create Tall com.apple.CoreSimulator.SimDeviceType.iPhone-15 "$RT")
-          B=$(xcrun simctl create Small com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation "$RT")
-          echo "TALL=$A" >> "$GITHUB_ENV"; echo "SMALL=$B" >> "$GITHUB_ENV"
-          for D in $A $B; do xcrun simctl boot $D; done
-          for D in $A $B; do xcrun simctl bootstatus $D -b >/dev/null; xcrun simctl status_bar $D override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3; done
+          xcrun simctl list runtimes
+          RT=$(xcrun simctl list runtimes -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=process.arch==="x64"?"x86_64":"arm64";console.log(JSON.parse(s).runtimes.filter(r=>r.isAvailable&&r.platform==="iOS"&&(!r.supportedArchitectures||r.supportedArchitectures.includes(a))).sort((a,b)=>a.version.localeCompare(b.version,undefined,{numeric:true})).at(-1).identifier)})')
+          echo "runtime $RT on $(uname -m), $(sysctl -n hw.ncpu) cores"
+          echo "TALL=$(xcrun simctl create Tall com.apple.CoreSimulator.SimDeviceType.iPhone-15 "$RT")" >> "$GITHUB_ENV"
+          echo "SMALL=$(xcrun simctl create Small com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation "$RT")" >> "$GITHUB_ENV"
           (nohup node partner/stand.mjs 7430 > /tmp/stand.log 2>&1 &); sleep 2; curl -fsS http://127.0.0.1:7430/up
+          mkdir -p /tmp/shots
+          # one at a time, an Intel Mac chokes on two
+          printf '%s\n' 'xcrun simctl boot $1; perl -e "alarm 780; exec @ARGV" xcrun simctl bootstatus $1 | tail -4; xcrun simctl status_bar $1 override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3' > /tmp/wake.sh
       - name: Tests, tall phone
         working-directory: ios/Fabi
         run: |
-          mkdir -p /tmp/shots
+          date; sh /tmp/wake.sh $TALL; date
           xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$TALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO > /tmp/tall.log 2>&1; R=$?
           grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tall.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
-          exit $R
-      - name: Tests, small phone
-        if: ${{ !cancelled() }}
-        working-directory: ios/Fabi
-        run: |
-          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$SMALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO \
-            -only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay > /tmp/small.log 2>&1; R=$?
-          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/small.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -40
           exit $R
       - name: A ping on the lock screen
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
           for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $TALL com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $TALL screenshot /tmp/shots/ping-$K.png; done
+          xcrun simctl shutdown $TALL
+      - name: Tests, small phone
+        if: ${{ !cancelled() }}
+        working-directory: ios/Fabi
+        run: |
+          xcrun simctl shutdown $SMALL 2>/dev/null; sh /tmp/wake.sh $SMALL; date
+          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$SMALL" -derivedDataPath /tmp/dd -parallel-testing-enabled NO \
+            -only-testing:FabiUITests/ScreensTests/testSampleDays -only-testing:FabiUITests/ScreensTests/testWrongCode -only-testing:FabiUITests/ScreensTests/testWholeWay > /tmp/small.log 2>&1; R=$?
+          grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/small.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -40
+          exit $R
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with: { name: shots, path: "/tmp/shots", retention-days: 3 }
