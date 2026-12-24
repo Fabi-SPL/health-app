@@ -91,6 +91,17 @@ final class WordsTests: XCTestCase {
         XCTAssertEqual(Words.widget(n, d, at: Date()).title, "No signal")
     }
 
+    // His band loses the phone for a few minutes: she sees the last pulse and its age, no alarm
+    func testDropout() {
+        let s = at("2026-01-10T12:00:00Z")
+        func n(_ st: HisState, _ ago: Double) -> Now { Now(at: s.timeIntervalSince1970, state: st, last: 80, seenAt: s - ago) }
+        XCTAssertEqual(Words.line(n(.awake, 370), nil, at: s, live: false), "Awake, last pulse 6 min ago")
+        XCTAssertEqual(Words.line(n(.asleep, 370), nil, at: s, live: false), "Asleep, last pulse 6 min ago")
+        XCTAssertEqual(Words.line(n(.awake, 30), nil, at: s, live: false), "Awake")
+        XCTAssertEqual(Words.line(n(.gone, 2400), nil, at: s, live: false), "Last seen 12:20 his time")
+        XCTAssertEqual(Words.widget(n(.awake, 370), nil, at: s).lines, ["He's up"])
+    }
+
     // No dashes, no hurried words in anything she reads
     func testTone() {
         let s = Samples.all!.days
@@ -99,7 +110,7 @@ final class WordsTests: XCTestCase {
 
     // the widget in both sizes, drawn to pictures and looked at beside the prototype
     @MainActor func testWidgetPictures() throws {
-        let all: [(String, [String], Color)] = [("Good day", ["Slept 7h 29m", "Recovery 72"], Look.heart), ("Asleep", ["Since 00:41", "his time"], Look.orb(.asleep)), ("No signal", ["Last seen Tue 23:59", "his time"], Look.orb(.gone)), ("Sharing is off", ["He stopped it", "for now"], Color(0x3E3338))]
+        let all: [(String, [String], Color)] = [("Good day", ["Slept 7h 29m", "Recovery 72"], Look.heart), ("Asleep", ["Since 00:41", "his time"], Look.orb(.asleep)), ("No signal", ["Last seen Tue 23:59", "his time"], Look.orb(.gone))]
         let sheet = VStack(spacing: 14) {
             ForEach(all.indices, id: \.self) { i in
                 HStack(spacing: 14) {

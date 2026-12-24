@@ -10,7 +10,7 @@ const ROUTES = {
   'GET /v1/now': 'now', 'GET /v1/day': 'day', 'GET /v1/settings': 'settings', 'POST /v1/settings': 'settings',
   'POST /v1/touch': 'touch', 'POST /v1/device': 'device', 'POST /v1/sign-out': 'sign_out', 'POST /v1/sign-in': 'sign_in',
 }
-const CODE = { signed_out: 401, stopped: 403, code: 401, bad: 400, unsigned: 400, clock: 401 }
+const CODE = { signed_out: 401, code: 401, bad: 400, unsigned: 400, clock: 401 }
 
 // at most n in the last ms, per name. Old names are swept, so the table cannot grow without end.
 export const limiter = (n, ms, now = Date.now) => {

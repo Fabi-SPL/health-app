@@ -50,10 +50,10 @@ struct Now: Decodable, Equatable {
     var state: HisState
     var pulse: Double?
     var beats: [Dot]?
+    var last: Double?          // while nothing live comes: the last pulse, seenAt says from when
     var seenAt: Date?
     var heart: Heart?
     var answer: String?        // only after a tap: waiting, too_soon
-    var hidden: [String]?      // what he keeps to himself
 }
 
 struct PulseLine: Decodable, Equatable { var points: [Dot]; var avg: Double; var high: Dot; var low: Dot }
@@ -94,7 +94,6 @@ struct Day: Decodable, Equatable {
     var energyDay: [Dot]?
     var strain: Strain?
     var week: [WeekDay]?
-    var hidden: [String]?
 }
 
 struct Pings: Decodable, Equatable {
@@ -107,7 +106,7 @@ struct Pings: Decodable, Equatable {
     var often: [String: Double]?   // nights a month under 360, 390, 420 minutes
 }
 
-enum DoorError: Error, Equatable { case signedOut, stopped, wrongCode, slowDown, bad, offline, down }
+enum DoorError: Error, Equatable { case signedOut, wrongCode, slowDown, bad, offline, down }
 
 struct Door {
     static let built = "BUILD_DOOR_URL"
@@ -177,7 +176,6 @@ struct Door {
                 return try await call(method, path, key: key, body: body, again: false)
             }
             throw String(decoding: data, as: UTF8.self).contains("\"code\"") ? DoorError.wrongCode : DoorError.signedOut
-        case 403: throw DoorError.stopped
         case 429: throw DoorError.slowDown
         case 400, 413: throw DoorError.bad
         default: throw DoorError.down

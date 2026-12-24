@@ -38,7 +38,7 @@ final class ScreensTests: XCTestCase {
     private func getIn() {
         // a stalled test machine took a minute here once: wait for whichever page comes, not for one of them
         let ask = app.buttons["not-now"], end = Date().addingTimeInterval(120)
-        while Date() < end, !ask.exists, !app.buttons["heart"].exists, !app.buttons["new-code"].exists { Thread.sleep(forTimeInterval: 0.5) }
+        while Date() < end, !ask.exists, !app.buttons["heart"].exists { Thread.sleep(forTimeInterval: 0.5) }
         if ask.exists { ask.tap() } else if app.textFields["code"].exists { print("STILL AT THE CODE: field '\(app.textFields["code"].value ?? "")', note '\(app.staticTexts["code-note"].label)'") }
     }
     private func reads(_ id: String, _ text: String, _ wait: Double = 45, file: StaticString = #filePath, line: UInt = #line) {
@@ -147,30 +147,12 @@ final class ScreensTests: XCTestCase {
     }
     // the first answer never arrives: the app asks again by itself and she is in
     func testLostAnswer() { signIn("LOSTANS001"); reads("line", "Up since"); shot("lost-answer") }
-    func testStopped() {
-        signIn("STOPPED001"); reads("line", "Up since"); shot("before-stop")
-        XCTAssertTrue(app.buttons["new-code"].waitForExistence(timeout: 50)); shot("stopped")
-        XCTAssertFalse(app.buttons["heart"].exists)
-    }
     func testSignedOutElsewhere() { signIn("SIGNOUT001"); reads("code-note", "signed out", 50); shot("signed-out") }
     func testServerDown() { signIn("DOWN000001"); reads("line", "Up since"); reads("line", "No answer right now", 60); shot("down"); app.buttons["heart"].tap(); reads("felt", "That did not go out"); shot("down-tap") }
     func testNothingYet() { signIn("NONIGHT001"); reads("line", "Awake"); reads("ring-Sleep", "Not in yet"); shot("no-night-now"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["no-night"].waitForExistence(timeout: 45)); shot("no-night-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("no-night-day") }
     func testEarlyNight() { signIn("NIGHT00001"); reads("line", "Asleep since"); app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.staticTexts["Stages come later in the night."].waitForExistence(timeout: 45)); shot("early-night") }
     func testBandOff() { signIn("GONE000001"); reads("line", "Last seen"); app.buttons["heart"].tap(); reads("felt", "He gets it when he's back"); shot("gone") }
-    // he switched numbers off for her: every place says so, the heart still goes out
-    func testAllPrivate() {
-        signIn("HIDDEN0001"); reads("line", "Awake"); reads("ring-Sleep", "Private"); reads("ring-Strain", "Private"); reads("felt", "Tap his heart"); shot("private-now")
-        app.buttons["heart"].tap(); buzzed()
-        app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["empty"].waitForExistence(timeout: 45)); shot("private-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("private-day")
-    }
-    func testSomePrivate() {
-        signIn("HIDDEN0002"); reads("ring-Sleep", "7:29", 45); reads("ring-Strain", "Private"); app.swipeUp(); Thread.sleep(forTimeInterval: 0.8); shot("some-now")
-        app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("some-day")
-    }
-    func testTimesPrivate() {
-        signIn("HIDDEN0003"); reads("line", "Asleep"); reads("ring-Sleep", "Asleep now", 45); XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Asleep since'")).firstMatch.exists); shot("times-now")
-        app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "no-night").matching(NSPredicate(format: "label CONTAINS 'Asleep now'")).firstMatch.waitForExistence(timeout: 45)); shot("times-sleep")
-        app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("times-day")
-    }
+    // his band lost his phone six minutes ago: awake, the last pulse with its age, and her tap waits for the band
+    func testDropout() { signIn("DROPPED001"); reads("line", "Awake, last pulse 6 min ago"); reads("ring-Energy", "Energy"); shot("dropout"); app.buttons["heart"].tap(); reads("felt", "Waiting for his band", 80); shot("dropout-tap") }
     func testPulseComingBack() { signIn("COMING0001"); reads("felt", "His pulse is coming back"); shot("coming-back") }
 }

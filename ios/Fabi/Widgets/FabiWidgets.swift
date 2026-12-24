@@ -33,9 +33,7 @@ struct Provider: TimelineProvider {
             let e = Entry(date: .now, title: w.title, lines: w.lines, color: Look.orb(n.state))
             await Last.shared.keep(e)
             return (e, 900)
-        } catch DoorError.signedOut { return (.out, 3600) } catch DoorError.stopped {
-            return (Entry(date: .now, title: "Sharing is off", lines: ["He stopped it", "for now"], color: Color(0x3E3338)), 3600)
-        } catch {
+        } catch DoorError.signedOut { return (.out, 3600) } catch {
             return (await Last.shared.recent() ?? Entry(date: .now, title: "No connection", lines: ["It comes back", "by itself"], color: Color(0x3E3338)), 300)
         }
     }

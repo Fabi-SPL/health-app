@@ -14,7 +14,7 @@ export const invite = {
 <li><b>Allow notifications</b><br>That is how you hear that he tapped back.</li></ol><script>${script}</script>`),
 }
 export const privacy = shell('Privacy', `${heart}<h1>Privacy</h1><p>Fabi Now is a private app for one person. It shows how Fabi is doing to his partner, because he wants her to see it.</p>
-<h2>What it shows</h2><p>His pulse, sleep, recovery and strain from his own wristband. He can end this at any time.</p>
+<h2>What it shows</h2><p>His pulse, sleep, recovery and strain from his own wristband.</p>
 <h2>What it keeps about you</h2><p>The taps you send, for up to 30 days in the list of pings, your notification settings, your time zone, the public half of a key made on your phone and the address Apple uses to reach it. No name, no mail address, no location, no contacts.</p>
 <h2>Where it goes</h2><p>To one server that belongs to Fabi, in Germany, over an encrypted connection. Nobody else gets it. No ads, no tracking, no analytics.</p>
 <h2>Notifications</h2><p>They go through Apple. What goes through Apple has no health value in it, your phone looks that up itself.</p>

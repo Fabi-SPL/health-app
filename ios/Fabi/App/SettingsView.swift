@@ -53,10 +53,10 @@ struct SettingsView: View {
                 line.frame(height: 1)
                 flip("He tapped back", nil, p.back, "ping-back") { on in m.change(["back": on]) { $0.back = on } }.frame(height: 56)
             }.padding(.horizontal, 16).background(box, in: .rect(cornerRadius: 20))
-            if !m.off("sleep") { VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 flip("He had a rough night", p.rough ? "Under \(Words.hours(p.roughUnderMin)), \(p.roughAt.map { "at \($0)" } ?? "when he gets up")" : nil, p.rough, "ping-rough") { on in m.change(["rough": on]) { $0.rough = on } }.frame(height: 66)
                 if p.rough { rough(p) }
-            }.padding(.horizontal, 16).background(box, in: .rect(cornerRadius: 20)) }
+            }.padding(.horizontal, 16).background(box, in: .rect(cornerRadius: 20))
         }
     }
     private func flip(_ name: String, _ more: String?, _ on: Bool, _ id: String, _ set: @escaping (Bool) -> Void) -> some View {
@@ -108,7 +108,7 @@ struct SettingsView: View {
         return VStack(spacing: 7) {
             Text(Date.now.formatted(.dateTime.weekday(.wide).day().month(.abbreviated).locale(Locale(identifier: "en_GB")))).type(16, .semibold, Color(0xE4DEE8))
             Text(p.roughAt ?? "08:53").type(52, .semibold).tracking(-1).frame(height: 56).padding(.bottom, 3)
-            if p.rough, !m.off("sleep") { ping("Fabi slept \(Words.dur(sleep))", "Go easy on him today", "now") }
+            if p.rough { ping("Fabi slept \(Words.dur(sleep))", "Go easy on him today", "now") }
             if p.back { ping("Fabi tapped back", "Two taps on his band", "12m ago") }
             if p.asleep { ping("Fabi is asleep", "Since 02:57 his time", "7h ago") }
             if !p.rough, !p.back, !p.asleep { Text("No pings").type(15, .regular, Color(0xE4DEE8)).frame(height: 40) }

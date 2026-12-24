@@ -3,7 +3,7 @@
 begin;
 set local lock_timeout = '2s';
 
--- Her side of the server: own login role, hearts there and back, live pulse, stop.
+-- Her side of the server: own login role, hearts there and back, live pulse.
 -- Her login gets the role "partner" (auth.users.role), never "authenticated", so none of the tables or functions other apps use open for it.
 -- A tap back comes only from a double_tap row in whoop_events (health app v119, commits 26297d9 and 59701e1). Nothing here writes to the strap.
 -- her tap may buzz it, but never while he sleeps. His app still has to ask partner_next_touch() and have its own gate case.
@@ -18,13 +18,11 @@ create table partner_app.link (
   partner uuid primary key references auth.users on delete cascade,
   owner uuid not null references auth.users on delete cascade,
   created_at timestamptz not null default now(),
-  revoked_at timestamptz,
-  buzz_allowed boolean not null default true,
   ping_asleep boolean not null default true,
   ping_rough boolean not null default true,
   ping_back boolean not null default true
 );
-create unique index link_one_per_owner on partner_app.link (owner) where revoked_at is null;
+create unique index link_one_per_owner on partner_app.link (owner);
 
 create table partner_app.touches (
   id uuid primary key default gen_random_uuid(),
@@ -61,7 +59,7 @@ revoke all on all tables in schema partner_app from public, anon, authenticated,
 create function public.partner_touch(p_kind text) returns text language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; last partner_app.touches;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  select * into l from partner_app.link where partner = auth.uid() for update;
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   select * into last from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
   if last.sent_at > now() - interval '20 seconds'
@@ -100,7 +98,7 @@ $$;
 create function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; t partner_app.touches; bpm int; state text;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
   select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
@@ -113,33 +111,22 @@ begin
     'state', case when t.answered_at is not null then 'tapped_back' when t.delivered_at is not null then 'delivered' else 'waiting' end, 'tapped_back_at', t.answered_at) end);
 end $$;
 
--- His app asks: is there a heart to hand over? Only while he is surely awake, with the band on and buzzes allowed.
+-- His app asks: is there a heart to hand over? Only while he is surely awake, with the band on.
 create function public.partner_next_touch() returns jsonb language sql stable security definer set search_path = '' as $$
   select jsonb_build_object('id', t.id, 'kind', t.kind)
   from partner_app.link l
   cross join lateral (select * from partner_app.touches x where x.partner = l.partner order by x.sent_at desc limit 1) t
   cross join lateral (select r.recorded_at, r.heart_rate from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1) h
-  where l.owner = auth.uid() and l.revoked_at is null and l.buzz_allowed and t.delivered_at is null
+  where l.owner = auth.uid() and t.delivered_at is null
     and h.recorded_at > now() - interval '1 minute' and h.heart_rate > 0 and (partner_app.sleep_now(l.owner)).surely_awake
 $$;
 
 create function public.partner_touch_delivered(p_id uuid) returns boolean language sql security definer set search_path = '' as $$
   with u as (update partner_app.touches t set delivered_at = now() from partner_app.link l
-    where t.id = p_id and t.delivered_at is null and l.partner = t.partner and l.owner = auth.uid() and l.revoked_at is null returning 1)
+    where t.id = p_id and t.delivered_at is null and l.partner = t.partner and l.owner = auth.uid() returning 1)
   select exists (select 1 from u)
 $$;
 
--- Take it all back: the next question from her phone already gets nothing, and she is logged out.
-create function public.partner_stop() returns boolean language plpgsql security definer set search_path = '' as $$
-declare who uuid;
-begin
-  update partner_app.link set revoked_at = now() where owner = auth.uid() and revoked_at is null returning partner into who;
-  if who is null then return false; end if;
-  delete from partner_app.touches where partner = who;
-  delete from partner_app.pings where partner = who;
-  delete from auth.sessions where user_id = who;
-  return true;
-end $$;
 
 -- His double tap answers her newest heart, if it reached him in the last 30 minutes. Anything else is ignored:
 -- band off, same tap twice, a tap that arrives over an hour late, a tap with no heart waiting.
@@ -147,7 +134,7 @@ end $$;
 create function partner_app.on_double_tap() returns trigger language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; t partner_app.touches; unix bigint; tapped timestamptz;
 begin
-  select * into l from partner_app.link where owner = new.user_id and revoked_at is null for update;
+  select * into l from partner_app.link where owner = new.user_id for update;
   if not found or (new.event_data->>'is_worn')::boolean is not true then return new; end if;
   unix := (new.event_data->>'strap_unix')::bigint; tapped := to_timestamp(unix);
   if tapped is null or tapped > now() + interval '1 minute' or tapped < now() - interval '1 hour'
@@ -193,12 +180,12 @@ begin
   end loop;
 end $$;
 
-revoke execute on function public.partner_touch(text), public.partner_now(), public.partner_next_touch(), public.partner_touch_delivered(uuid), public.partner_stop() from public, anon, authenticated, service_role;
+revoke execute on function public.partner_touch(text), public.partner_now(), public.partner_next_touch(), public.partner_touch_delivered(uuid) from public, anon, authenticated, service_role;
 revoke execute on all functions in schema partner_app from public;
 grant execute on function public.partner_touch(text), public.partner_now() to partner;
-grant execute on function public.partner_next_touch(), public.partner_touch_delivered(uuid), public.partner_stop() to authenticated;
+grant execute on function public.partner_next_touch(), public.partner_touch_delivered(uuid) to authenticated;
 
--- Second part: her settings and what her Sleep and Day screens show.
+-- Second part: her settings and what her Sleep and Day screens show. Needs switch-on.sql first.
 -- Two more functions for her login, still no table. Journal, mood, illness, drinking, heart numbers of the night and alarms stay out.
 alter table partner_app.link
   add column rough_under_min int not null default 390 check (rough_under_min between 240 and 480),
@@ -218,7 +205,7 @@ $$;
 create function public.partner_settings(p jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  select * into l from partner_app.link where partner = auth.uid() for update;
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   if p ? 'tz' and not exists (select 1 from pg_catalog.pg_timezone_names where name = p->>'tz') then raise exception 'unknown time zone' using errcode = '22023'; end if;
   update partner_app.link set
@@ -232,7 +219,7 @@ end $$;
 create function public.partner_day() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; o uuid; d date := (now() at time zone 'Europe/Berlin')::date; j jsonb; n record; parts jsonb; z record;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   o := l.owner;
   select c.day into j from partner_app.day_cache c where c.owner = o and c.made_at > now() - interval '3 minutes';
@@ -274,7 +261,7 @@ $$;
 revoke execute on function public.partner_settings(jsonb), public.partner_day(), partner_app.rough_due(timestamptz, time, text) from public, anon, authenticated, service_role;
 grant execute on function public.partner_settings(jsonb), public.partner_day() to partner;
 
--- Third part: her real app.
+-- Third part: her real app. Needs switch-on.sql and switch-on-2.sql first.
 -- Her phone never holds a login. A one time code becomes one long random key for that phone, stored here only as a hash.
 -- The door service on the server box may run partner_call and nothing else, the ping service two functions and nothing else.
 create role partner_door nologin noinherit;
@@ -309,14 +296,13 @@ create unique index pings_once_a_night on partner_app.pings (partner, kind, nigh
 
 create function partner_app.hash(p text) returns bytea language sql immutable set search_path = '' as $$ select extensions.digest(coalesce(p, ''), 'sha256') $$;
 
--- A new code, printed once. 10 letters without the ones people mix up (30^10). Opens a stopped link again: only he can run this.
+-- A new code, printed once. 10 letters without the ones people mix up (30^10). Only he can run this.
 create function partner_app.new_code(p_owner uuid, p_days int default 14) returns text language plpgsql set search_path = '' as $$
 declare a text := 'ABCDEFGHJKMNPQRSTVWXYZ23456789'; c text := ''; b int; who uuid;
 begin
   select partner into who from partner_app.link where owner = p_owner order by created_at desc limit 1 for update;
   if who is null then raise exception 'no link'; end if;
   while length(c) < 10 loop b := get_byte(extensions.gen_random_bytes(1), 0); if b < 240 then c := c || substr(a, b % 30 + 1, 1); end if; end loop;
-  update partner_app.link set revoked_at = null where partner = who and revoked_at is not null;
   delete from partner_app.codes where partner = who and used_at is null;
   insert into partner_app.codes (hash, partner, expires_at) values (partner_app.hash(c), who, now() + make_interval(days => p_days));
   return c;
@@ -329,7 +315,7 @@ begin
   if p_what = 'sign_in' then
     update partner_app.codes c set used_at = now() from partner_app.link l
      where c.hash = partner_app.hash(upper(regexp_replace(left(coalesce(p_args->>'code', ''), 40), '[^A-Za-z0-9]', '', 'g'))) and c.used_at is null and c.expires_at > now()
-       and l.partner = c.partner and l.revoked_at is null returning c.partner into who;
+       and l.partner = c.partner returning c.partner into who;
     if who is null then return '{"error": "code"}'; end if;
     k := encode(extensions.gen_random_bytes(32), 'hex');
     delete from partner_app.devices where partner = who;
@@ -338,7 +324,6 @@ begin
   end if;
   select * into v from partner_app.devices where key_hash = partner_app.hash(p_key);
   if not found then return '{"error": "signed_out"}'; end if;
-  if not exists (select 1 from partner_app.link where partner = v.partner and revoked_at is null) then return '{"error": "stopped"}'; end if;
   if v.seen_at < now() - interval '5 minutes' then update partner_app.devices set seen_at = now() where id = v.id; end if;
   perform set_config('request.jwt.claim.sub', '', true), set_config('request.jwt.claims', json_build_object('sub', v.partner, 'role', 'partner')::text, true);
   case p_what
@@ -360,7 +345,7 @@ end $$;
 create or replace function public.partner_touch(p_kind text) returns text language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; last partner_app.touches;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  select * into l from partner_app.link where partner = auth.uid() for update;
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   select * into last from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
   if last.sent_at > now() - interval '20 seconds'
@@ -379,7 +364,7 @@ create or replace function public.partner_next_touch() returns jsonb language sq
   from partner_app.link l
   cross join lateral (select * from partner_app.touches x where x.partner = l.partner order by x.sent_at desc limit 1) t
   cross join lateral (select r.recorded_at, r.heart_rate from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1) h
-  where l.owner = auth.uid() and l.revoked_at is null and l.buzz_allowed and t.delivered_at is null and t.sent_at > now() - interval '12 hours'
+  where l.owner = auth.uid() and t.delivered_at is null and t.sent_at > now() - interval '12 hours'
     and h.recorded_at > now() - interval '1 minute' and h.heart_rate > 0 and (partner_app.sleep_now(l.owner)).surely_awake
 $$;
 
@@ -387,7 +372,7 @@ $$;
 create or replace function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; t partner_app.touches; bpm int; state text; seen timestamptz; beats jsonb;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
   select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
@@ -437,7 +422,7 @@ create or replace function public.partner_day() returns jsonb language plpgsql s
 declare l partner_app.link; o uuid; hr int := extract(hour from now() at time zone 'Europe/Berlin'); d date := (now() at time zone 'Europe/Berlin')::date; j jsonb; n public.health_metrics; w public.smart_wake_sessions;
   parts jsonb; live jsonb; sleeping boolean; plan jsonb; day0 timestamptz; usual jsonb; hs boolean;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   o := l.owner;
   select c.day into j from partner_app.day_cache c where c.owner = o and c.made_at > now() - interval '3 minutes';
@@ -494,7 +479,7 @@ $$;
 create function public.partner_pings_due() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; r timestamptz; loc timestamp := now() at time zone 'Europe/Berlin'; nd date;
 begin
-  for l in select * from partner_app.link where revoked_at is null loop
+  for l in select * from partner_app.link loop
     nd := (loc + interval '5 hours')::date;
     if l.ping_asleep and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
       insert into partner_app.pings (partner, kind, night) values (l.partner, 'asleep', nd) on conflict do nothing;
@@ -511,7 +496,7 @@ begin
   end loop;
   update partner_app.pings set done_at = now(), outcome = 'expired' where done_at is null and created_at < now() - case kind when 'back' then interval '10 minutes' when 'asleep' then interval '30 minutes' else interval '2 hours' end;
   delete from partner_app.pings where created_at < now() - interval '30 days';
-  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner and k.revoked_at is null
+  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner
     left join partner_app.devices d on d.partner = p.partner where p.done_at is null), '[]');
 end $$;
 
@@ -521,18 +506,6 @@ create function public.partner_ping_done(p_id uuid, p_outcome text, p_dead text 
   with u as (update partner_app.pings set done_at = now(), outcome = p_outcome where id = p_id and done_at is null returning 1) select exists (select 1 from u)
 $$;
 
-create or replace function public.partner_stop() returns boolean language plpgsql security definer set search_path = '' as $$
-declare who uuid;
-begin
-  update partner_app.link set revoked_at = now() where owner = auth.uid() and revoked_at is null returning partner into who;
-  if who is null then return false; end if;
-  delete from partner_app.touches where partner = who;
-  delete from partner_app.pings where partner = who;
-  delete from partner_app.codes where partner = who;
-  update partner_app.devices set push_token = null, push_env = null where partner = who;
-  delete from auth.sessions where user_id = who;
-  return true;
-end $$;
 
 create or replace function partner_app.problems() returns setof text language sql stable security definer set search_path = '' as $$
   select r.r || ' can read or write ' || c.oid::regclass from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join (values ('partner'), ('partner_door'), ('partner_ping')) r(r)
@@ -560,7 +533,7 @@ delete from partner_app.day_cache;
 create or replace function public.partner_settings(p jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  select * into l from partner_app.link where partner = auth.uid() for update;
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   if p ? 'tz' and not exists (select 1 from pg_catalog.pg_timezone_names where name = p->>'tz') then raise exception 'unknown time zone' using errcode = '22023'; end if;
   update partner_app.link set
@@ -572,39 +545,13 @@ begin
     'often', (select jsonb_object_agg(v::text, round(30.0 * (select count(*) from t where t.m < v) / (select count(*) from t), 1)) from unnest(array[360, 390, 420]) v where (select count(*) from t) >= 20)));
 end $$;
 
--- Part five: a switch for him per number. What is off never leaves the server, her app shows the place as private. Everything is on until he says otherwise.
-alter table partner_app.link add column hidden text[] not null default '{}',
-  add constraint link_hidden_known check (hidden <@ array['pulse', 'sleep', 'score', 'stages', 'times', 'recovery', 'hrv', 'rest', 'breath', 'energy', 'strain']);
+-- Part five: his day with the numbers of the night, the week and how often a rough night happens.
 
--- sleep takes everything about his nights with it
-create function partner_app.cut(j jsonb, h text[]) returns jsonb language plpgsql immutable set search_path = '' as $$
-declare k text;
-begin
-  if j is null or coalesce(array_length(h, 1), 0) = 0 then return j; end if;
-  j := j || jsonb_build_object('hidden', to_jsonb(h));
-  if 'sleep' = any(h) then h := h || array['score', 'stages', 'times']; j := j || '{"night": null, "live": null}'; j := j #- '{recovery,usual,sleep_min}'; end if;
-  if 'pulse' = any(h) then j := (j - 'pulse_day') #- '{night,pulse}' #- '{live,pulse}'; end if;
-  if 'score' = any(h) then j := j #- '{night,score}'; end if;
-  if 'stages' = any(h) then foreach k in array array['deep', 'light', 'dreaming', 'awake', 'parts'] loop j := j #- array['night', k] #- array['live', k]; end loop; end if;
-  if 'times' = any(h) then
-    j := (j - 'asleep_since' - 'tonight') #- '{night,from}' #- '{night,to}' #- '{night,pulse}' #- '{live,from}' #- '{live,pulse}';
-  end if;
-  if 'recovery' = any(h) then j := j #- '{recovery,score}'; end if;
-  foreach k in array array['hrv', 'rest', 'breath'] loop if k = any(h) then j := j #- array['recovery', k] #- array['recovery', 'usual', k]; end if; end loop;
-  if 'energy' = any(h) then j := j - 'energy' - 'energy_day'; end if;
-  if 'strain' = any(h) then j := j - 'strain'; end if;
-  if jsonb_typeof(j->'week') = 'array' then
-    j := jsonb_set(j, '{week}', (select jsonb_agg(w - case when 'sleep' = any(h) then array['asleep_min'] else '{}'::text[] end - case when 'times' = any(h) then array['from', 'to'] else '{}'::text[] end - case when 'strain' = any(h) then array['strain'] else '{}'::text[] end order by n)
-      from jsonb_array_elements(j->'week') with ordinality x(w, n)));
-  end if;
-  return j;
-end $$;
-revoke all on function partner_app.cut(jsonb, text[]) from public;
 
 create or replace function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; t partner_app.touches; bpm int; state text; seen timestamptz; beats jsonb;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
   select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
@@ -618,8 +565,7 @@ begin
     select jsonb_agg(jsonb_build_array(round(extract(epoch from r.recorded_at)::numeric, 1), r.heart_rate) order by r.recorded_at) into beats
       from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '9 seconds' and r.heart_rate between 30 and 220 and r.source is distinct from 'whoop_ble_backfill';
   end if;
-  if 'pulse' = any(l.hidden) then bpm := null; beats := null; end if;
-  return jsonb_build_object('hidden', to_jsonb(l.hidden), 'at', round(extract(epoch from now())::numeric, 1), 'state', state, 'pulse', bpm, 'beats', beats, 'seen_at', seen, 'heart', case when t.id is null then null else jsonb_build_object('kind', t.kind, 'sent_at', t.sent_at,
+  return jsonb_build_object('at', round(extract(epoch from now())::numeric, 1), 'state', state, 'pulse', bpm, 'beats', beats, 'seen_at', seen, 'heart', case when t.id is null then null else jsonb_build_object('kind', t.kind, 'sent_at', t.sent_at,
     'state', case when t.answered_at is not null then 'tapped_back' when t.delivered_at is not null then 'delivered' when t.sent_at < now() - interval '12 hours' then 'missed' else 'waiting' end, 'delivered_at', t.delivered_at, 'tapped_back_at', t.answered_at) end);
 end $$;
 
@@ -627,11 +573,11 @@ create or replace function public.partner_day() returns jsonb language plpgsql s
 declare l partner_app.link; o uuid; hr int := extract(hour from now() at time zone 'Europe/Berlin'); d date := (now() at time zone 'Europe/Berlin')::date; j jsonb; n public.health_metrics; w public.smart_wake_sessions;
   parts jsonb; live jsonb; sleeping boolean; plan jsonb; day0 timestamptz; usual jsonb; hs boolean;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   o := l.owner;
   select c.day into j from partner_app.day_cache c where c.owner = o and c.made_at > now() - interval '3 minutes';
-  if found then return partner_app.cut(j, l.hidden); end if;
+  if found then return j; end if;
   select s.asleep into sleeping from partner_app.sleep_now(o) s;
   select exists (select 1 from public.health_metrics h where h.user_id = o and h.metric_date = d and h.sleep_end is not null) into hs;
   if hr < 12 and not sleeping and not hs then d := d - 1; end if;
@@ -666,18 +612,18 @@ begin
     'week', (select jsonb_agg(jsonb_build_object('day', g::date, 'asleep_min', case when h.night_data = 'complete' then h.deep_sleep_min + h.light_sleep_min + h.rem_sleep_min end, 'from', case when h.night_data = 'complete' then h.sleep_start end, 'to', case when h.night_data = 'complete' then h.sleep_end end, 'strain', h.strain_score) order by g)
              from generate_series(d - 6, d, interval '1 day') g left join public.health_metrics h on h.user_id = o and h.metric_date = g::date));
   insert into partner_app.day_cache values (o, now(), j) on conflict (owner) do update set made_at = excluded.made_at, day = excluded.day;
-  return partner_app.cut(j, l.hidden);
+  return j;
 end $$;
 
 create or replace function public.partner_pings_due() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; r timestamptz; loc timestamp := now() at time zone 'Europe/Berlin'; nd date;
 begin
-  for l in select * from partner_app.link where revoked_at is null loop
+  for l in select * from partner_app.link loop
     nd := (loc + interval '5 hours')::date;
     if l.ping_asleep and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
       insert into partner_app.pings (partner, kind, night) values (l.partner, 'asleep', nd) on conflict do nothing;
     end if;
-    if l.ping_rough and not ('sleep' = any(l.hidden)) then
+    if l.ping_rough then
       for h in select m.metric_date, m.sleep_end, m.deep_sleep_min + m.light_sleep_min + m.rem_sleep_min mins from public.health_metrics m where m.user_id = l.owner and m.metric_date >= loc::date - 1 and m.night_data = 'complete' and m.sleep_end is not null
           and coalesce(m.excluded, false) = false and not exists (select 1 from partner_app.pings p where p.partner = l.partner and p.kind = 'rough' and p.night = m.metric_date) loop
         r := greatest(partner_app.rough_due(h.sleep_end, l.rough_at, l.tz), h.sleep_end + interval '30 minutes');
@@ -689,14 +635,14 @@ begin
   end loop;
   update partner_app.pings set done_at = now(), outcome = 'expired' where done_at is null and created_at < now() - case kind when 'back' then interval '10 minutes' when 'asleep' then interval '30 minutes' else interval '2 hours' end;
   delete from partner_app.pings where created_at < now() - interval '30 days';
-  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner and k.revoked_at is null
+  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner
     left join partner_app.devices d on d.partner = p.partner where p.done_at is null), '[]');
 end $$;
 
 create or replace function public.partner_settings(p jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link;
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null for update;
+  select * into l from partner_app.link where partner = auth.uid() for update;
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   if p ? 'tz' and not exists (select 1 from pg_catalog.pg_timezone_names where name = p->>'tz') then raise exception 'unknown time zone' using errcode = '22023'; end if;
   update partner_app.link set
@@ -705,11 +651,10 @@ begin
   where partner = l.partner returning * into l;
   return (with t as (select h.deep_sleep_min + h.light_sleep_min + h.rem_sleep_min m from public.health_metrics h where h.user_id = l.owner and h.night_data = 'complete' and coalesce(h.excluded, false) = false order by h.metric_date desc limit 90)
     select jsonb_build_object('asleep', l.ping_asleep, 'rough', l.ping_rough, 'back', l.ping_back, 'rough_under_min', l.rough_under_min, 'rough_at', to_char(l.rough_at, 'HH24:MI'), 'tz', l.tz,
-    'often', case when not ('sleep' = any(l.hidden)) then (select jsonb_object_agg(v::text, round(30.0 * (select count(*) from t where t.m < v) / (select count(*) from t), 1)) from unnest(array[360, 390, 420]) v where (select count(*) from t) >= 20) end));
+    'often', (select jsonb_object_agg(v::text, round(30.0 * (select count(*) from t where t.m < v) / (select count(*) from t), 1)) from unnest(array[360, 390, 420]) v where (select count(*) from t) >= 20)));
 end $$;
 
--- Part six, what an outside check of the door found. A phone he cut off stays cut off when he starts again. Bed and wake times off also takes what they can be read from:
--- the lines that start when he gets up, how long he is asleep so far, and the ping that he fell asleep.
+-- Part six, what an outside check of the door found.
 -- Her energy number is worked out with his own highest pulse, like in his app.
 create or replace function partner_app.new_code(p_owner uuid, p_days int default 14) returns text language plpgsql set search_path = '' as $$
 declare a text := 'ABCDEFGHJKMNPQRSTVWXYZ23456789'; c text := ''; b int; who uuid;
@@ -717,50 +662,27 @@ begin
   select partner into who from partner_app.link where owner = p_owner order by created_at desc limit 1 for update;
   if who is null then raise exception 'no link'; end if;
   while length(c) < 10 loop b := get_byte(extensions.gen_random_bytes(1), 0); if b < 240 then c := c || substr(a, b % 30 + 1, 1); end if; end loop;
-  update partner_app.link set revoked_at = null where partner = who and revoked_at is not null;
-  if found then delete from partner_app.devices where partner = who; end if;
   delete from partner_app.codes where partner = who and used_at is null;
   insert into partner_app.codes (hash, partner, expires_at) values (partner_app.hash(c), who, now() + make_interval(days => p_days));
   return c;
 end $$;
 
-create or replace function partner_app.cut(j jsonb, h text[]) returns jsonb language plpgsql immutable set search_path = '' as $$
-declare k text;
-begin
-  if j is null or coalesce(array_length(h, 1), 0) = 0 then return j; end if;
-  j := j || jsonb_build_object('hidden', to_jsonb(h));
-  if 'sleep' = any(h) then h := h || array['score', 'stages', 'times']; j := j || '{"night": null, "live": null}'; j := j #- '{recovery,usual,sleep_min}'; end if;
-  if 'pulse' = any(h) then j := (j - 'pulse_day') #- '{night,pulse}' #- '{live,pulse}'; end if;
-  if 'score' = any(h) then j := j #- '{night,score}'; end if;
-  if 'stages' = any(h) then foreach k in array array['deep', 'light', 'dreaming', 'awake', 'parts'] loop j := j #- array['night', k] #- array['live', k]; end loop; end if;
-  if 'times' = any(h) then
-    foreach k in array array['asleep_min', 'deep', 'light', 'dreaming', 'awake', 'parts'] loop j := j #- array['live', k]; end loop;
-    j := (j - 'asleep_since' - 'tonight' - 'pulse_day' - 'energy_day') #- '{night,from}' #- '{night,to}' #- '{night,pulse}' #- '{live,from}' #- '{live,pulse}';
-  end if;
-  if 'recovery' = any(h) then j := j #- '{recovery,score}'; end if;
-  foreach k in array array['hrv', 'rest', 'breath'] loop if k = any(h) then j := j #- array['recovery', k] #- array['recovery', 'usual', k]; end if; end loop;
-  if 'energy' = any(h) then j := j - 'energy' - 'energy_day'; end if;
-  if 'strain' = any(h) then j := j - 'strain'; end if;
-  if jsonb_typeof(j->'week') = 'array' then
-    j := jsonb_set(j, '{week}', (select jsonb_agg(w - case when 'sleep' = any(h) then array['asleep_min'] else '{}'::text[] end - case when 'times' = any(h) then array['from', 'to'] else '{}'::text[] end - case when 'strain' = any(h) then array['strain'] else '{}'::text[] end order by n)
-      from jsonb_array_elements(j->'week') with ordinality x(w, n)));
-  end if;
-  return j;
-end $$;
 
 create or replace function public.partner_day() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; o uuid; hr int := extract(hour from now() at time zone 'Europe/Berlin'); d date := (now() at time zone 'Europe/Berlin')::date; j jsonb; n public.health_metrics; w public.smart_wake_sessions;
   parts jsonb; live jsonb; sleeping boolean; plan jsonb; day0 timestamptz; usual jsonb; hs boolean; was text[];
 begin
-  select * into l from partner_app.link where partner = auth.uid() and revoked_at is null;
+  select * into l from partner_app.link where partner = auth.uid();
   if not found then raise exception 'no access' using errcode = '42501'; end if;
   o := l.owner;
   select c.day into j from partner_app.day_cache c where c.owner = o and c.made_at > now() - interval '3 minutes';
-  if found then return partner_app.cut(j, l.hidden); end if;
+  if found then return j; end if;
   -- his numbers get worked out as his: some health functions give a stranger's login a general value instead
   was := array[current_setting('request.jwt.claims', true), current_setting('request.jwt.claim.sub', true)];
   perform set_config('request.jwt.claims', '', true), set_config('request.jwt.claim.sub', '', true);
-  select s.asleep into sleeping from partner_app.sleep_now(o) s;
+  -- a short dropout of his band: judged at his last pulse, like partner_now does it
+  select s.asleep into sleeping from partner_app.sleep_now(o, coalesce((select case when r.recorded_at between now() - interval '30 minutes' and now() - interval '1 minute' then r.recorded_at end
+    from public.realtime_health r where r.user_id = o order by r.recorded_at desc limit 1), now())) s;
   select exists (select 1 from public.health_metrics h where h.user_id = o and h.metric_date = d and h.sleep_end is not null) into hs;
   if hr < 12 and not sleeping and not hs then d := d - 1; end if;
   select * into n from public.health_metrics h where h.user_id = o and h.metric_date = d and h.sleep_start is not null and h.sleep_end is not null and h.night_data = 'complete';
@@ -795,18 +717,18 @@ begin
              from generate_series(d - 6, d, interval '1 day') g left join public.health_metrics h on h.user_id = o and h.metric_date = g::date));
   insert into partner_app.day_cache values (o, now(), j) on conflict (owner) do update set made_at = excluded.made_at, day = excluded.day;
   perform set_config('request.jwt.claims', coalesce(was[1], ''), true), set_config('request.jwt.claim.sub', coalesce(was[2], ''), true);
-  return partner_app.cut(j, l.hidden);
+  return j;
 end $$;
 
 create or replace function public.partner_pings_due() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; r timestamptz; loc timestamp := now() at time zone 'Europe/Berlin'; nd date;
 begin
-  for l in select * from partner_app.link where revoked_at is null loop
+  for l in select * from partner_app.link loop
     nd := (loc + interval '5 hours')::date;
-    if l.ping_asleep and not (l.hidden && array['sleep', 'times']) and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
+    if l.ping_asleep and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
       insert into partner_app.pings (partner, kind, night) values (l.partner, 'asleep', nd) on conflict do nothing;
     end if;
-    if l.ping_rough and not ('sleep' = any(l.hidden)) then
+    if l.ping_rough then
       for h in select m.metric_date, m.sleep_end, m.deep_sleep_min + m.light_sleep_min + m.rem_sleep_min mins from public.health_metrics m where m.user_id = l.owner and m.metric_date >= loc::date - 1 and m.night_data = 'complete' and m.sleep_end is not null
           and coalesce(m.excluded, false) = false and not exists (select 1 from partner_app.pings p where p.partner = l.partner and p.kind = 'rough' and p.night = m.metric_date) loop
         r := greatest(partner_app.rough_due(h.sleep_end, l.rough_at, l.tz), h.sleep_end + interval '30 minutes');
@@ -818,7 +740,7 @@ begin
   end loop;
   update partner_app.pings set done_at = now(), outcome = 'expired' where done_at is null and created_at < now() - case kind when 'back' then interval '10 minutes' when 'asleep' then interval '30 minutes' else interval '2 hours' end;
   delete from partner_app.pings where created_at < now() - interval '30 days';
-  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner and k.revoked_at is null
+  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner
     left join partner_app.devices d on d.partner = p.partner where p.done_at is null), '[]');
 end $$;
 
@@ -836,7 +758,7 @@ begin
      where c.hash = partner_app.hash(upper(regexp_replace(left(coalesce(p_args->>'code', ''), 40), '[^A-Za-z0-9]', '', 'g'))) and ((c.used_at is null and c.expires_at > now())
        -- the answer got lost on the way: the same phone may ask again for ten minutes, nobody else
        or (c.used_at > now() - interval '10 minutes' and exists (select 1 from partner_app.devices d where d.partner = c.partner and d.bind = b and d.made_at >= c.used_at)))
-       and l.partner = c.partner and l.revoked_at is null returning c.partner into who;
+       and l.partner = c.partner returning c.partner into who;
     if who is null then return '{"error": "code"}'; end if;
     k := encode(extensions.gen_random_bytes(32), 'hex');
     delete from partner_app.devices where partner = who;
@@ -845,7 +767,6 @@ begin
   end if;
   select * into v from partner_app.devices where key_hash = partner_app.hash(p_key);
   if not found then return '{"error": "signed_out"}'; end if;
-  if not exists (select 1 from partner_app.link where partner = v.partner and revoked_at is null) then return '{"error": "stopped"}'; end if;
   if v.seen_at < now() - interval '5 minutes' then update partner_app.devices set seen_at = now() where id = v.id; end if;
   perform set_config('request.jwt.claim.sub', '', true), set_config('request.jwt.claims', json_build_object('sub', v.partner, 'role', 'partner')::text, true);
   case p_what
@@ -867,12 +788,12 @@ end $$;
 create or replace function public.partner_pings_due() returns jsonb language plpgsql security definer set search_path = '' as $$
 declare l partner_app.link; h record; r timestamptz; loc timestamp := now() at time zone 'Europe/Berlin'; nd date;
 begin
-  for l in select * from partner_app.link where revoked_at is null loop
+  for l in select * from partner_app.link loop
     nd := (loc + interval '5 hours')::date;
-    if l.ping_asleep and not (l.hidden && array['sleep', 'times']) and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
+    if l.ping_asleep and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
       insert into partner_app.pings (partner, kind, night) values (l.partner, 'asleep', nd) on conflict do nothing;
     end if;
-    if l.ping_rough and not ('sleep' = any(l.hidden)) then
+    if l.ping_rough then
       for h in select m.metric_date, m.sleep_end, m.deep_sleep_min + m.light_sleep_min + m.rem_sleep_min mins from public.health_metrics m where m.user_id = l.owner and m.metric_date >= loc::date - 1 and m.night_data = 'complete' and m.sleep_end is not null
           and coalesce(m.excluded, false) = false and not exists (select 1 from partner_app.pings p where p.partner = l.partner and p.kind = 'rough' and p.night = m.metric_date) loop
         r := greatest(partner_app.rough_due(h.sleep_end, l.rough_at, l.tz), h.sleep_end + interval '30 minutes');
@@ -885,8 +806,32 @@ begin
   update partner_app.pings set done_at = now(), outcome = 'expired' where done_at is null and created_at < now() - case kind when 'back' then interval '10 minutes' when 'asleep' then interval '30 minutes' else interval '2 hours' end;
   delete from partner_app.pings where created_at < now() - interval '30 days';
   delete from partner_app.touches where sent_at < now() - interval '30 days';
-  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner and k.revoked_at is null
+  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner
     left join partner_app.devices d on d.partner = p.partner where p.done_at is null), '[]');
+end $$;
+
+-- Part nine: his band loses the phone for a few minutes five or six times a day, that is normal and no reason to look worried. Up to 30 minutes she keeps seeing whether he is awake or asleep,
+-- together with his last pulse and when it was. A band that is off his wrist still says no signal at once. A number that stands still for 30 s counts as gone, the last one that moved is handed out instead.
+create or replace function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; h record; t partner_app.touches; bpm int; was int; state text; seen timestamptz; beats jsonb;
+begin
+  select * into l from partner_app.link where partner = auth.uid();
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
+  state := case when h.recorded_at is null or h.recorded_at < now() - interval '30 minutes' or coalesce(h.heart_rate, 0) = 0 then 'no_signal'
+                when (partner_app.sleep_now(l.owner, case when h.recorded_at < now() - interval '1 minute' then h.recorded_at else now() end)).asleep then 'asleep' else 'awake' end;
+  if state <> 'no_signal' and h.recorded_at > now() - interval '10 seconds' and h.heart_rate between 30 and 220
+     and exists (select 1 from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '30 seconds' and r.heart_rate <> h.heart_rate)
+  then bpm := h.heart_rate;
+    select jsonb_agg(jsonb_build_array(round(extract(epoch from r.recorded_at)::numeric, 1), r.heart_rate) order by r.recorded_at) into beats
+      from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '9 seconds' and r.heart_rate between 30 and 220 and r.source is distinct from 'whoop_ble_backfill';
+  else
+    select r.recorded_at, r.heart_rate into seen, was from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '3 days' and r.heart_rate between 30 and 220
+       and (h.recorded_at < now() - interval '10 seconds' or r.heart_rate <> h.heart_rate) order by r.recorded_at desc limit 1;
+  end if;
+  return jsonb_build_object('at', round(extract(epoch from now())::numeric, 1), 'state', state, 'pulse', bpm, 'beats', beats, 'last', was, 'seen_at', seen, 'heart', case when t.id is null then null else jsonb_build_object('kind', t.kind, 'sent_at', t.sent_at,
+    'state', case when t.answered_at is not null then 'tapped_back' when t.delivered_at is not null then 'delivered' when t.sent_at < now() - interval '12 hours' then 'missed' else 'waiting' end, 'delivered_at', t.delivered_at, 'tapped_back_at', t.answered_at) end);
 end $$;
 
 notify pgrst, 'reload schema';

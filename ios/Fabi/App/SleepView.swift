@@ -4,12 +4,11 @@ import SwiftUI
 struct Quiet: View {
     @Environment(AppModel.self) private var m
     let room: Room
-    var kept = false
     var body: some View {
         VStack(spacing: 0) {
-            Image(systemName: kept ? "lock.fill" : m.wire == .loading || m.wire == .fine ? "hourglass" : "wifi.slash").font(.system(size: 32, weight: .semibold)).foregroundStyle(Color(0xCDBFC4)).opacity(0.7)
-            Text(kept ? "Private" : m.wire == .offline ? "No connection" : m.wire == .down ? "No answer right now" : "One moment").type(24, .bold).padding(.top, 14)
-            Text(kept ? "He keeps this one to himself." : m.wire == .loading || m.wire == .fine ? "Getting his day." : "It comes back by itself.").type(17, .regular, Color(0xCDBFC4))
+            Image(systemName: m.wire == .loading || m.wire == .fine ? "hourglass" : "wifi.slash").font(.system(size: 32, weight: .semibold)).foregroundStyle(Color(0xCDBFC4)).opacity(0.7)
+            Text(m.wire == .offline ? "No connection" : m.wire == .down ? "No answer right now" : "One moment").type(24, .bold).padding(.top, 14)
+            Text(m.wire == .loading || m.wire == .fine ? "Getting his day." : "It comes back by itself.").type(17, .regular, Color(0xCDBFC4))
         }
         .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.top, room.h * 0.24).accessibilityElement(children: .combine).accessibilityIdentifier("empty")
     }
@@ -24,7 +23,7 @@ struct SleepView: View {
         Page(room: room, tab: .sleep) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Sleep").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityIdentifier("title-sleep").accessibilityAddTraits(.isHeader)
-                if let day = m.day, day.state == "on", m.off("sleep") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on" {
+                if let day = m.day, day.state == "on" {
                     if day.asleep == true { night(day.live, live: true) } else { night(day.night, live: false) }
                     VStack(alignment: .leading, spacing: 36) {
                         overnight(day)
@@ -56,13 +55,13 @@ struct SleepView: View {
                 Spacer()
                 if all > 0, n.awake != nil { Text("\(Int((min / all * 100).rounded()))% of the time asleep") }
             }.type(14, .regular, sub).row(18).padding(.top, 8)
-            if let p = n.parts, p.count > 1, !live || n.settled == true { stages(n, p, live, min) } else if !m.off("stages"), !(live && m.off("times")) {
+            if let p = n.parts, p.count > 1, !live || n.settled == true { stages(n, p, live, min) } else {
                 Text(live ? "Stages come later in the night." : "No stages for this night.").type(15, .regular, sub).padding(.top, 26)
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                Text(live ? m.off("times") ? "Asleep now" : "Just fell asleep" : "No sleep counted yet").type(24, .bold)
-                Text(live ? m.off("times") ? "The hours come when he is up." : "Numbers come in a few minutes." : "It comes a little after he gets up.").type(17, .regular, sub)
+                Text(live ? "Just fell asleep" : "No sleep counted yet").type(24, .bold)
+                Text(live ? "Numbers come in a few minutes." : "It comes a little after he gets up.").type(17, .regular, sub)
             }.padding(.top, 26).accessibilityElement(children: .combine).accessibilityIdentifier("no-night")
         }
     }
@@ -116,7 +115,7 @@ struct SleepView: View {
     // ---------- when he went to bed and got up, minutes from midnight of that day over there
     private struct Bed { var name: String, a: Double?, b: Double?, last: Bool }
     @ViewBuilder private func beds(_ day: Day) -> some View {
-        if let w = day.week, w.count > 1, !m.off("times") {
+        if let w = day.week, w.count > 1 {
             let list: [Bed] = w.indices.map { i in
                 let last = i == w.count - 1, live = last && day.asleep == true
                 let from = w[i].from ?? (live ? day.live?.from ?? day.asleepSince : nil), to = w[i].to ?? (live ? day.madeAt : nil)

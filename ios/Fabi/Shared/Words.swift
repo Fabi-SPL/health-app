@@ -66,8 +66,10 @@ enum Words {
         }
     }
 
-    static func line(_ now: Now?, _ day: Day?, at t: Date) -> String {
+    static func line(_ now: Now?, _ day: Day?, at t: Date, live: Bool = true) -> String {
         guard let now else { return "One moment" }
+        // a band that lost the phone for a few minutes is nothing to worry about: say how old the last pulse is
+        if !live, now.state != .gone, let d = now.seenAt, t.timeIntervalSince(d) >= 60 { return "\(now.state == .asleep ? "Asleep" : "Awake"), last pulse \(Int(t.timeIntervalSince(d) / 60)) min ago" }
         switch now.state {
         case .gone: return now.seenAt.map { "Last seen \(since($0, now: t)) his time" } ?? "No signal"
         case .asleep:

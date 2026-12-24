@@ -9,9 +9,8 @@ struct DayView: View {
         Page(room: room, tab: .day) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Day").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityIdentifier("title-day").accessibilityAddTraits(.isHeader)
-                if m.day?.state == "on", m.off("strain"), m.off("energy") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on" {
+                if let day = m.day, day.state == "on" {
                     let s = m.state == .gone ? nil : day.strain
-                    if !m.off("strain") {
                     Gauge270(value: s?.score).frame(width: min(room.w * 0.66, 280)).frame(maxWidth: .infinity).padding(.top, 20)
                         .accessibilityElement(children: .ignore).accessibilityLabel(s.map { String(format: "Strain %.1f of 21", $0.score) } ?? "Strain, no number")
                     scale(s?.score).padding(.top, 10)
@@ -21,11 +20,10 @@ struct DayView: View {
                         part("Stress", "tension", s?.stress, Look.pink)
                         part("Autonomic", "nerves", s?.autonomic, Look.teal)
                     }.padding(.top, 24)
-                    }
                     VStack(alignment: .leading, spacing: 36) {
                         energy(day)
-                        if !m.off("strain") { week(day) }
-                    }.padding(.top, m.off("strain") ? 24 : 36).id("mid")
+                        week(day)
+                    }.padding(.top, 36).id("mid")
                 } else { Quiet(room: room) }
             }.padding(.top, room.top + 12).padding(.horizontal, 20)
         }
@@ -59,7 +57,7 @@ struct DayView: View {
                 Curve(points: p, lo: 0, hi: 100, color: c, marks: [.init(dot: b)], last: live ? "now" : Words.clock(b.t), back: Look.dayBack, sub: sub, rule: rule,
                       say: "His energy from \(Words.clock(a.t)) to \(Words.clock(b.t)), \(Int(a.v.rounded())) to \(Int(b.v.rounded())) percent")
             }
-        } else if let e = day.energy, m.state != .gone {   // the line is private, because it starts when he gets up
+        } else if let e = day.energy, m.state != .gone {
             let asleep = day.asleep == true
             VStack(alignment: .leading, spacing: 0) {
                 Head("Energy", "\(Int(e))%", Look.energy(e, asleep: asleep), big: true)

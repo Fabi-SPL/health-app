@@ -56,7 +56,6 @@ struct RootView: View {
                 switch m.stage {
                 case .welcome: WelcomeView(room: room)
                 case .askPings: AskPingsView(room: room)
-                case .stopped: StoppedView(room: room)
                 case .live, .sample: Pages(room: room)
                 }
             }

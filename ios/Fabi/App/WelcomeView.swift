@@ -77,18 +77,3 @@ struct AskPingsView: View {
     }
     private func row(_ icon: String, _ c: Color, _ s: String) -> some View { HStack(spacing: 14) { Image(systemName: icon).font(.system(size: 20, weight: .semibold)).foregroundStyle(c).frame(width: 30); Text(s).type(19, .medium) } }
 }
-
-struct StoppedView: View {
-    @Environment(AppModel.self) private var m
-    let room: Room
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            Mark(size: 110, color: Color(0x3E3338))
-            Text("He stopped sharing").type(30, .bold).tracking(-0.6).padding(.top, 22)
-            Text("Nothing of his is on this phone. If he starts again, he sends you a new link.").type(17, .regular, Look.soft).multilineTextAlignment(.center).padding(.top, 8)
-            Spacer()
-            MainButton("I have a new link") { m.signOut() }.accessibilityIdentifier("new-code")
-        }.padding(.horizontal, 24).padding(.top, room.top).padding(.bottom, room.bottom + 24).frame(width: room.w, height: room.h).background(Look.nowBack)
-    }
-}

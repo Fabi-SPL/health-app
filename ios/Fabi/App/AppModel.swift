@@ -14,7 +14,7 @@ struct Samples: Decodable {
 final class AppModel {
     static let shared = AppModel()
 
-    enum Stage: Equatable { case welcome, askPings, live, sample, stopped }
+    enum Stage: Equatable { case welcome, askPings, live, sample }
     enum Wire: Equatable { case loading, fine, offline, down }
     enum Tab: Int, CaseIterable { case now, sleep, day }
 
@@ -74,8 +74,8 @@ final class AppModel {
     // What the drawing may claim. Without a connection nothing on screen counts as live.
     var state: HisState? { wire == .fine || now == nil ? now?.state : .gone }
 
-    // He can switch single numbers off for her. The server leaves them out, the screens say why the place is empty.
-    func off(_ k: String) -> Bool { (now?.hidden ?? day?.hidden ?? []).contains(k) }
+    // His band loses the phone for a few minutes several times a day: the last pulse stays, faded and with its age.
+    func faded(at d: Date) -> Double? { pulse(at: d) == nil && (state == .awake || state == .asleep) ? now?.last : nil }
 
     func pulse(at d: Date) -> Double? {
         guard let now, let s = state, s == .awake || s == .asleep, let p = now.pulse else { return nil }
@@ -102,7 +102,7 @@ final class AppModel {
         if let n = note, d < n.until { return (n.text, false, false) }
         if sending { return ("On its way", false, false) }
         guard let s = now?.state else { return (wire == .loading ? "One moment" : "Tap his heart", false, true) }
-        if let h = Words.heart(heart(at: d), state: s, pulseShown: pulse(at: d) != nil || off("pulse"), at: moment(d)) { return (h.text, h.back, false) }
+        if let h = Words.heart(heart(at: d), state: s, pulseShown: pulse(at: d) != nil, at: moment(d)) { return (h.text, h.back, false) }
         return ("Tap his heart", false, true)
     }
     // a small heart stays on the big one until his band is back or he is up
@@ -111,7 +111,7 @@ final class AppModel {
     func line(at d: Date) -> String {
         if wire == .offline { return "No connection" }
         if wire == .down { return "No answer right now" }
-        return Words.line(now, day, at: moment(d))
+        return Words.line(now, day, at: moment(d), live: pulse(at: d) != nil)
     }
 
     // ---------- the tap
@@ -148,7 +148,7 @@ final class AppModel {
     // ---------- talking to the door
     func wake() {
         awake = true
-        guard key != nil, stage == .live || stage == .askPings || stage == .stopped else { return }
+        guard key != nil, stage == .live || stage == .askPings else { return }
         startNow(); startDay()
         Task { await loadPings(); await look() }
     }
@@ -178,7 +178,6 @@ final class AppModel {
         let before = now?.state
         offset = n.at - Date().timeIntervalSince1970
         misses = 0; wire = .fine
-        if stage == .stopped { stage = .live }
         if let h = n.heart, h.state == "tapped_back", let b = h.tappedBackAt, n.at - b.timeIntervalSince1970 < 120, UserDefaults.standard.double(forKey: "seenBack") != b.timeIntervalSince1970 {
             UserDefaults.standard.set(b.timeIntervalSince1970, forKey: "seenBack")
             cameBack()
@@ -191,7 +190,6 @@ final class AppModel {
         if e is CancellationError || Task.isCancelled { return true }
         switch e as? DoorError {
         case .signedOut: leave(note: "This phone was signed out. Ask him for a new link."); return true
-        case .stopped: stage = .stopped; settingsOpen = false; nowLoop?.cancel(); dayLoop?.cancel(); now = nil; day = nil; WidgetCenter.shared.reloadAllTimelines(); return true
         case .slowDown: return false
         default:
             guard count else { return false }
@@ -260,7 +258,7 @@ final class AppModel {
     }
     func open(_ url: URL) {
         guard url.scheme == "fabinow" else { return }
-        if url.host == "code", stage == .welcome || stage == .stopped || stage == .sample {
+        if url.host == "code", stage == .welcome || stage == .sample {
             stage = .welcome; code = Words.code(url.lastPathComponent); signIn()
         }
         if url.host == "sleep" { tab = .sleep }
