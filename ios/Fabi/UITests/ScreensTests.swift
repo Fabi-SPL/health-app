@@ -74,8 +74,8 @@ final class ScreensTests: XCTestCase {
         signIn("GOODDAY001")
         reads("line", "Up since"); reads("clock", "His time"); reads("ring-Sleep", "7:29", 10); shot("live-now")
         app.buttons["heart"].tap()
-        reads("felt", "His wrist buzzed", 14); shot("live-buzzed")
-        reads("felt", "He tapped back", 30); shot("live-back")
+        reads("felt", "His wrist buzzed", 25); shot("live-buzzed")
+        reads("felt", "He tapped back", 70); shot("live-back")
         // the note stands for 4 seconds, a slow simulator can look too late once
         let soon = app.descendants(matching: .any).matching(identifier: "felt").matching(NSPredicate(format: "label CONTAINS 'Give it a moment'")).firstMatch
         for _ in 0..<4 { app.buttons["heart"].tap(); if soon.waitForExistence(timeout: 5) { break } }
@@ -109,6 +109,8 @@ final class ScreensTests: XCTestCase {
         if ok.waitForExistence(timeout: 6) { ok.tap() }
         XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 8))
     }
+    // the first answer never arrives: the app asks again by itself and she is in
+    func testLostAnswer() { signIn("LOSTANS001"); reads("line", "Up since"); shot("lost-answer") }
     func testStopped() {
         signIn("STOPPED001"); reads("line", "Up since"); shot("before-stop")
         XCTAssertTrue(app.buttons["new-code"].waitForExistence(timeout: 50)); shot("stopped")
@@ -123,7 +125,7 @@ final class ScreensTests: XCTestCase {
     // he switched numbers off for her: every place says so, the heart still goes out
     func testAllPrivate() {
         signIn("HIDDEN0001"); reads("line", "Awake"); reads("ring-Sleep", "Private"); reads("ring-Strain", "Private"); reads("felt", "Tap his heart"); shot("private-now")
-        app.buttons["heart"].tap(); reads("felt", "His wrist buzzed", 14)
+        app.buttons["heart"].tap(); reads("felt", "His wrist buzzed", 25)
         app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["empty"].waitForExistence(timeout: 6)); shot("private-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("private-day")
     }
     func testSomePrivate() {

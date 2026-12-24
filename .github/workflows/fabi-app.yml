@@ -122,10 +122,13 @@ jobs:
         continue-on-error: true
         run: |
           for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $ID com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $ID screenshot /tmp/shots/ping-$K.png; done
+      # pictures and logs only: when GitHub does not take them the tests still count
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: ${{ !cancelled() }}
         with: { name: "shots-${{ matrix.part }}", path: "/tmp/shots", retention-days: 3 }
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: failure()
         with: { name: "logs-${{ matrix.part }}", path: "/tmp/*.log", retention-days: 3 }
 

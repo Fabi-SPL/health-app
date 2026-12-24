@@ -2,6 +2,42 @@
 begin;
 set local lock_timeout = '2s';
 
+delete from partner_app.devices;
+alter table partner_app.devices drop column bind;
+
+create or replace function public.partner_call(p_key text, p_what text, p_args jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v partner_app.devices; who uuid; k text; r text;
+begin
+  if p_what = 'sign_in' then
+    update partner_app.codes c set used_at = now() from partner_app.link l
+     where c.hash = partner_app.hash(upper(regexp_replace(left(coalesce(p_args->>'code', ''), 40), '[^A-Za-z0-9]', '', 'g'))) and c.used_at is null and c.expires_at > now()
+       and l.partner = c.partner and l.revoked_at is null returning c.partner into who;
+    if who is null then return '{"error": "code"}'; end if;
+    k := encode(extensions.gen_random_bytes(32), 'hex');
+    delete from partner_app.devices where partner = who;
+    insert into partner_app.devices (partner, key_hash) values (who, partner_app.hash(k));
+    return jsonb_build_object('key', k);
+  end if;
+  select * into v from partner_app.devices where key_hash = partner_app.hash(p_key);
+  if not found then return '{"error": "signed_out"}'; end if;
+  if not exists (select 1 from partner_app.link where partner = v.partner and revoked_at is null) then return '{"error": "stopped"}'; end if;
+  if v.seen_at < now() - interval '5 minutes' then update partner_app.devices set seen_at = now() where id = v.id; end if;
+  perform set_config('request.jwt.claim.sub', '', true), set_config('request.jwt.claims', json_build_object('sub', v.partner, 'role', 'partner')::text, true);
+  case p_what
+    when 'now' then return public.partner_now();
+    when 'day' then return public.partner_day();
+    when 'settings' then return public.partner_settings(coalesce(p_args, '{}'));
+    when 'touch' then
+      if coalesce(p_args->>'kind', '') not in ('long', 'double', 'beat') then return '{"error": "bad"}'; end if;
+      r := public.partner_touch(p_args->>'kind'); return public.partner_now() || jsonb_build_object('answer', r);
+    when 'device' then
+      if coalesce(p_args->>'token', '') !~ '^[0-9a-f]{32,200}$' or coalesce(p_args->>'env', '') not in ('sandbox', 'production') then return '{"error": "bad"}'; end if;
+      update partner_app.devices set push_token = p_args->>'token', push_env = p_args->>'env' where id = v.id; return '{"ok": true}';
+    when 'sign_out' then delete from partner_app.devices where id = v.id; return '{"ok": true}';
+    else return '{"error": "bad"}';
+  end case;
+end $$;
+
 create or replace function partner_app.new_code(p_owner uuid, p_days int default 14) returns text language plpgsql set search_path = '' as $$
 declare a text := 'ABCDEFGHJKMNPQRSTVWXYZ23456789'; c text := ''; b int; who uuid;
 begin

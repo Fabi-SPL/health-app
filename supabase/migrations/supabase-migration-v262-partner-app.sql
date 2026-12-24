@@ -858,5 +858,46 @@ begin
     'often', case when l.paused_at is null and not ('sleep' = any(l.hidden)) then (select jsonb_object_agg(v::text, round(30.0 * (select count(*) from t where t.m < v) / (select count(*) from t), 1)) from unnest(array[360, 390, 420]) v where (select count(*) from t) >= 20) end));
 end $$;
 
+-- Part seven: a login belongs to one phone. Her phone makes a key of its own that cannot leave it and signs every call. The door checks the signature and hands on
+-- the login together with a hash of that key, and only the pair opens anything here. A copied login alone is worth nothing.
+delete from partner_app.devices;
+alter table partner_app.devices add column bind text not null check (bind ~ '^[0-9a-f]{64}$');
+
+create or replace function public.partner_call(p_key text, p_what text, p_args jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v partner_app.devices; who uuid; k text; r text; b text := p_args->>'bind';
+begin
+  if p_what = 'sign_in' then
+    if b is null or b !~ '^[0-9a-f]{64}$' then return '{"error": "bad"}'; end if;
+    update partner_app.codes c set used_at = coalesce(c.used_at, now()) from partner_app.link l
+     where c.hash = partner_app.hash(upper(regexp_replace(left(coalesce(p_args->>'code', ''), 40), '[^A-Za-z0-9]', '', 'g'))) and ((c.used_at is null and c.expires_at > now())
+       -- the answer got lost on the way: the same phone may ask again for ten minutes, nobody else
+       or (c.used_at > now() - interval '10 minutes' and exists (select 1 from partner_app.devices d where d.partner = c.partner and d.bind = b and d.made_at >= c.used_at)))
+       and l.partner = c.partner and l.revoked_at is null returning c.partner into who;
+    if who is null then return '{"error": "code"}'; end if;
+    k := encode(extensions.gen_random_bytes(32), 'hex');
+    delete from partner_app.devices where partner = who;
+    insert into partner_app.devices (partner, key_hash, bind) values (who, partner_app.hash(k || ':' || b), b);
+    return jsonb_build_object('key', k);
+  end if;
+  select * into v from partner_app.devices where key_hash = partner_app.hash(p_key);
+  if not found then return '{"error": "signed_out"}'; end if;
+  if not exists (select 1 from partner_app.link where partner = v.partner and revoked_at is null) then return '{"error": "stopped"}'; end if;
+  if v.seen_at < now() - interval '5 minutes' then update partner_app.devices set seen_at = now() where id = v.id; end if;
+  perform set_config('request.jwt.claim.sub', '', true), set_config('request.jwt.claims', json_build_object('sub', v.partner, 'role', 'partner')::text, true);
+  case p_what
+    when 'now' then return public.partner_now();
+    when 'day' then return public.partner_day();
+    when 'settings' then return public.partner_settings(coalesce(p_args, '{}'));
+    when 'touch' then
+      if coalesce(p_args->>'kind', '') not in ('long', 'double', 'beat') then return '{"error": "bad"}'; end if;
+      r := public.partner_touch(p_args->>'kind'); return public.partner_now() || jsonb_build_object('answer', r);
+    when 'device' then
+      if coalesce(p_args->>'token', '') !~ '^[0-9a-f]{32,200}$' or coalesce(p_args->>'env', '') not in ('sandbox', 'production') then return '{"error": "bad"}'; end if;
+      update partner_app.devices set push_token = p_args->>'token', push_env = p_args->>'env' where id = v.id; return '{"ok": true}';
+    when 'sign_out' then delete from partner_app.devices where id = v.id; return '{"ok": true}';
+    else return '{"error": "bad"}';
+  end case;
+end $$;
+
 notify pgrst, 'reload schema';
 commit;

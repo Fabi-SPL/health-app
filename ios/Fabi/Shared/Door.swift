@@ -188,7 +188,11 @@ struct Door {
     struct Fine: Decodable { var ok: Bool }
     static func signIn(_ code: String) async throws -> String {
         guard Signer.make() else { throw DoorError.down }
-        return (try await call("POST", "sign-in", body: ["code": code]) as Key).key
+        // the answer can get lost on the way: the server gives the same phone its login again for ten minutes
+        do { return (try await call("POST", "sign-in", body: ["code": code]) as Key).key } catch DoorError.down {
+            try await Task.sleep(for: .seconds(1.5))
+            return (try await call("POST", "sign-in", body: ["code": code]) as Key).key
+        }
     }
     static func now(_ key: String) async throws -> Now { try await call("GET", "now", key: key) }
     static func day(_ key: String) async throws -> Day { try await call("GET", "day", key: key) }
