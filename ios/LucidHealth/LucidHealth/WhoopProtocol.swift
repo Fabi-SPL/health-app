@@ -89,6 +89,29 @@ enum StrapHapticReason: String, CaseIterable {
     case debugTest         = "debug_test"
 }
 
+/// When the strap serves history and when live pulse runs. The strap does one or the other, so the pulse
+/// goes first and history takes turns behind it.
+enum HistoryTurn {
+    /// Night staging and the smart alarm read the backfill, so there the gap still downloads right at the connect.
+    static func downloadsFirst(sleeping: Bool, appActive: Bool, outsideAlarmWindow: Bool) -> Bool {
+        if !outsideAlarmWindow { return true }
+        return sleeping && !appActive
+    }
+
+    /// Live pulse between two chunks: asleep the staging needs the longer stretch.
+    static func liveSeconds(sleeping: Bool) -> TimeInterval { sleeping ? 300 : 12 }
+
+    /// The commands sent after a stream start (firmware, battery, raw capture off) run for 3.4 s. One of them
+    /// landing after the history request leaves the strap silent.
+    static func waitBeforeStop(sinceLiveStart: TimeInterval) -> TimeInterval { max(0, 5 - sinceLiveStart) }
+
+    /// 58,406 batches in 30 days: 99.9 % came within 8.3 s of the one before, the first one within 23.3 s.
+    static func stallSeconds(batches: Int) -> TimeInterval { batches > 0 ? 20 : 40 }
+
+    /// A stalled download that already moved the strap's read pointer has a rest worth asking for again.
+    static func keepsBacklogAfterStall(batches: Int) -> Bool { batches > 1 }
+}
+
 enum StrapHapticGate {
     static func decide(
         reason: StrapHapticReason,

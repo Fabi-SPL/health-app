@@ -2007,11 +2007,12 @@ class SupabaseClient {
     }
 
     /// Returns set of unix-second-epochs of minutes that already have realtime_health
-    /// rows in the window. iOS converts to a Set<Int> for O(1) lookup during dedup.
-    func fetchMinutesWithData(since: Date, until: Date) async -> Set<Int> {
+    /// rows in the window. iOS converts to a Set<Int> for O(1) lookup during dedup. nil means the server did not
+    /// answer: reading that as "nothing covered" once stored a whole chunk twice.
+    func fetchMinutesWithData(since: Date, until: Date) async -> Set<Int>? {
         do {
             try await ensureAuth()
-            guard let token = accessToken else { return [] }
+            guard let token = accessToken else { return nil }
             let isoFmt = ISO8601DateFormatter()
             isoFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             let body: [String: Any] = [
@@ -2051,7 +2052,7 @@ class SupabaseClient {
             guard code < 300,
                   let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 log("fetchMinutesWithData failed HTTP \(code)")
-                return []
+                return nil
             }
             // Sanity: warn if response was still truncated (i.e. >100k minutes,
             // which would mean a multi-month window — shouldn't happen).
@@ -2065,7 +2066,7 @@ class SupabaseClient {
             return Set(arr.compactMap { ($0["minute_epoch"] as? NSNumber)?.intValue })
         } catch {
             log("fetchMinutesWithData error: \(error.localizedDescription)")
-            return []
+            return nil
         }
     }
 

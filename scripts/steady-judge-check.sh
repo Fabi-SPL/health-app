@@ -47,6 +47,21 @@ grep -q 'DispatchQueue\.getSpecific(key: doubleTapQueueKey)' "$SB" || {
 }
 echo "ok   static guard: single haptic write gate + zero QuickTag + no CMD 66 + no Build 324 NWPathMonitor deadlock"
 
+# Live pulse goes first and history takes turns behind it (before: 37 s without a pulse after a reconnect,
+# 4 to 9 min app freezes, a sync killed by the "I'm awake" tap)
+code() { grep -v '^[[:space:]]*//' "$1"; }
+fail() { echo "FAIL $1"; exit 1; }
+SEQ=$(code "$BLE" | awk '/private func runConnectionSequence\(\)/{p=1} /private func startLivePulse\(\)/{p=0} p')
+[ "$(echo "$SEQ" | grep -n 'startLivePulse()' | head -1 | cut -d: -f1)" -lt "$(echo "$SEQ" | grep -n 'batteryPacket()' | head -1 | cut -d: -f1)" ] || fail "live pulse no longer starts before the handshake"
+echo "$SEQ" | grep -q 'gapCheckFromKey' || fail "a link that dies early hides its gap again"
+[ "$(code "$BLE" | grep -c 'stopHRPacket()')" = "2" ] || fail "live pulse is switched off somewhere new (only pauseLiveAndDownload and disconnect may)"
+PAUSE=$(code "$BLE" | awk '/private func pauseLiveAndDownload\(/{p=1} /private func endHistoryChunk\(/{p=0} p')
+[ "$(echo "$PAUSE" | grep -n 'fetchMinutesWithData' | head -1 | cut -d: -f1)" -lt "$(echo "$PAUSE" | grep -n 'stopHRPacket()' | head -1 | cut -d: -f1)" ] || fail "live pulse stops before the server answered"
+[ "$(code "$BLE" | grep -c 'endHistoryChunk(reason: "')" = "2" ] || fail "a strap buzz or its stop no longer ends a running chunk"
+code "$SB" | grep -c 'func fetchMinutesWithData(since: Date, until: Date) async -> Set<Int>?' >/dev/null || fail "a failed covered-minutes fetch reads as nothing covered"
+code "$BLE" | grep -c 'char.uuid != CBUUID(string: "2A37")' >/dev/null || fail "2A37 is subscribed again"
+echo "ok   static guard: pulse first, covered minutes before the pause, buzz ends the chunk, no 2A37"
+
 OUT=$(mktemp -d)
 {
   echo "import Foundation"
@@ -286,6 +301,17 @@ for i in 46..<100 {
     if gym.step(hr: 88, now: t0.addingTimeInterval(Double(i))) { readyChimed = true }
 }
 check("gym judge fires ready chime once HR recovers >= 65% after min rest", readyChimed && gym.phase == .ready && gym.recoveryPct == 100)
+
+// 6b. HistoryTurn: who gets the strap, live pulse or history
+check("awake or app open: pulse first, history after", !HistoryTurn.downloadsFirst(sleeping: false, appActive: false, outsideAlarmWindow: true)
+      && !HistoryTurn.downloadsFirst(sleeping: true, appActive: true, outsideAlarmWindow: true))
+check("asleep with the app closed, or near the alarm: the gap downloads at once", HistoryTurn.downloadsFirst(sleeping: true, appActive: false, outsideAlarmWindow: true)
+      && HistoryTurn.downloadsFirst(sleeping: false, appActive: true, outsideAlarmWindow: false))
+check("history request stays clear of the 3.4 s of start commands", stride(from: 0.0, through: 10.0, by: 0.5).allSatisfy { $0 + HistoryTurn.waitBeforeStop(sinceLiveStart: $0) >= 5 })
+check("a stall ends after 20 s, 40 s before the first batch, and only a moved pointer keeps the backlog",
+      HistoryTurn.stallSeconds(batches: 0) == 40 && HistoryTurn.stallSeconds(batches: 1) == 20
+      && !HistoryTurn.keepsBacklogAfterStall(batches: 0) && !HistoryTurn.keepsBacklogAfterStall(batches: 1) && HistoryTurn.keepsBacklogAfterStall(batches: 2))
+check("asleep live pulse gets 5 min between chunks, awake 12 s", HistoryTurn.liveSeconds(sleeping: true) == 300 && HistoryTurn.liveSeconds(sleeping: false) == 12)
 
 // 7. WhoopProtocol.parseExtendedBattery (real CMD 98 & Event 63 Harvard frames)
 func hexData(_ s: String) -> Data {

@@ -50,6 +50,7 @@ private struct TodayV3Screen: View {
     @State private var sleepLights: SupabaseClient.SleepLightsStatus? = nil
     @State private var sheet: TodayV3SheetKind? = nil
     @State private var loadTask: Task<Void, Never>? = nil
+    @State private var pullOnReturn = false
 
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
@@ -80,11 +81,19 @@ private struct TodayV3Screen: View {
         }
         .task(id: isSelected) {
             guard isSelected else { return }
-            await runLoad(pull: !store.loadedOnce)
+            let pull = pullOnReturn || !store.loadedOnce
+            pullOnReturn = false
+            await runLoad(pull: pull)
         }
         .onReceive(tick) { d in now = d }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && isSelected { Task { await runLoad(pull: false) } }
+            guard phase == .active && isSelected else { return }
+            let pull = pullOnReturn
+            pullOnReturn = false
+            Task { await runLoad(pull: pull) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .strapHistoryCaughtUp)) { _ in
+            if scenePhase == .active && isSelected { Task { await runLoad(pull: true) } } else { pullOnReturn = true }
         }
         .task { await openForScreenshot() }
         .sheet(item: $sheet) { (k: TodayV3SheetKind) in
@@ -259,6 +268,8 @@ extension TodayV3Screen {
     @MainActor
     func load(pull: Bool = true) async {
         now = Date()
+        // What the server already has goes on screen first; the recompute behind it takes longer.
+        if pull && !store.loadedOnce { await store.refresh(force: false) }
         await ble.syncTonightPlan()
         if let plan = await ble.supabase.fetchTonightPlan() { tonight = plan }
         if pull {
@@ -287,7 +298,6 @@ extension TodayV3Screen {
         } else {
             backPlan = nil
         }
-        if let c = try? await SupabaseClient.shared.cutStatus() { cut = c }
         if let sl = await SupabaseClient.shared.fetchSleepLightsStatus() { sleepLights = sl }
         await ble.refreshNapStatus()
         if let y = await fetchYesterdayStrain() { yesterdayStrain = y }
@@ -299,6 +309,8 @@ extension TodayV3Screen {
             dayBatteryLive = day.batteryLive
         }
         if let s = day.serverStrain { engine.strainScore = (s * 10).rounded() / 10 }
+        // Last, the slowest call here (1.4 s and up).
+        if let c = try? await SupabaseClient.shared.cutStatus() { cut = c }
     }
 
     @MainActor
