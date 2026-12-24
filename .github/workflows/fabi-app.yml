@@ -193,6 +193,7 @@ jobs:
           A="$RUNNER_TEMP/Fabi.xcarchive/Products/Applications/Fabi.app"
           for X in FabiWidgets FabiNotify; do test -d "$A/PlugIns/$X.appex" || { echo "::error::$X is missing from the app"; exit 1; }; done
           for X in "$A" "$A/PlugIns/FabiWidgets.appex" "$A/PlugIns/FabiNotify.appex"; do codesign -d --entitlements - --xml "$X" 2>/dev/null | grep -q "com.fabi.fabi.shared" || { echo "::error::no shared key group in $(basename "$X")"; exit 1; }; done
+          for X in "$A" "$A/PlugIns/FabiWidgets.appex" "$A/PlugIns/FabiNotify.appex"; do plutil -lint "$X/PrivacyInfo.xcprivacy" || { echo "::error::no privacy file in $(basename "$X")"; exit 1; }; done
           codesign -d --entitlements - --xml "$A" 2>/dev/null | grep -q "aps-environment" || { echo "::error::no push in the app"; exit 1; }
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Fabi.xcarchive" -exportOptionsPlist ExportOptions.plist -exportPath "$RUNNER_TEMP/export" 2>&1 | tail -5
           test -n "$(find "$RUNNER_TEMP/export" -name '*.ipa')"

@@ -21,7 +21,7 @@ targets:
   Fabi:
     type: application
     platform: iOS
-    sources: [App, Shared]
+    sources: [App, Shared, { path: Privacy/PrivacyInfo.xcprivacy, buildPhase: resources }]
     dependencies:
       - target: FabiWidgets
       - target: FabiNotify
@@ -63,7 +63,7 @@ targets:
   FabiWidgets:
     type: app-extension
     platform: iOS
-    sources: [Widgets, Shared]
+    sources: [Widgets, Shared, { path: Privacy/PrivacyInfo.xcprivacy, buildPhase: resources }]
     info:
       path: Widgets/Info.plist
       properties:
@@ -88,7 +88,7 @@ targets:
   FabiNotify:
     type: app-extension
     platform: iOS
-    sources: [Notify, Shared]
+    sources: [Notify, Shared, { path: Privacy/PrivacyInfo.xcprivacy, buildPhase: resources }]
     info:
       path: Notify/Info.plist
       properties:
