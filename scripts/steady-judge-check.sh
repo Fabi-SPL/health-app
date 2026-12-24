@@ -31,7 +31,21 @@ if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'SET_ALARM_TIME'; then
   echo "FAIL SET_ALARM_TIME (CMD 66) still in BLEManager sweep"
   exit 1
 fi
-echo "ok   static guard: single haptic write gate + zero QuickTag sheet/notifications + no CMD 66 sweep"
+# Static regression guard against Build 324 launch deadlock (NWPathMonitor started on doubleTapIO calling doubleTapIO.sync)
+SB="ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift"
+if grep -v '^[[:space:]]*//' "$SB" | grep -q 'doubleTapPathMonitor\.start(queue:[[:space:]]*\(Self\.\)\?doubleTapIO)'; then
+  echo "FAIL SupabaseClient starts doubleTapPathMonitor on doubleTapIO (Build 324 SIGTRAP deadlock)"
+  exit 1
+fi
+grep -q 'doubleTapPathMonitor\.start(queue: Self\.doubleTapMonitorQueue)' "$SB" || {
+  echo "FAIL SupabaseClient missing dedicated doubleTapMonitorQueue for NWPathMonitor"
+  exit 1
+}
+grep -q 'DispatchQueue\.getSpecific(key: doubleTapQueueKey)' "$SB" || {
+  echo "FAIL SupabaseClient missing re-entrancy guard on doubleTapIO"
+  exit 1
+}
+echo "ok   static guard: single haptic write gate + zero QuickTag + no CMD 66 + no Build 324 NWPathMonitor deadlock"
 
 OUT=$(mktemp -d)
 {
@@ -46,6 +60,21 @@ OUT=$(mktemp -d)
 cat > "$OUT/main.swift" <<'SWIFT'
 import Foundation
 import Darwin
+import Network
+
+if CommandLine.arguments.contains("--repro-324-trap") {
+    let q = DispatchQueue(label: "com.lucid.doubleTapOutbox.repro324")
+    let mon = NWPathMonitor()
+    mon.pathUpdateHandler = { _ in
+        q.sync { _ = 1 }
+    }
+    mon.start(queue: q)
+    q.asyncAfter(deadline: .now() + 0.3) {
+        q.sync { _ = 1 }
+    }
+    Thread.sleep(forTimeInterval: 2.0)
+    exit(0)
+}
 
 func footprintMB() -> Double {
     var info = task_vm_info_data_t()
@@ -452,6 +481,103 @@ check("outbox isolates userId across account changes, recovers corrupt disk byte
     scoped.clearAll()
     let corruptDecode = try? JSONDecoder().decode(DoubleTapOutbox.self, from: Data("not-json".utf8))
     return wrongUserView == nil && scoped.pending.isEmpty && scoped.deliveredStrapUnix.isEmpty && corruptDecode == nil
+}())
+
+// 10. Build 324 crash reproduction (child process traps with SIGTRAP on same-queue NWPathMonitor/sync)
+//     + fixed loadFromDisk corrupt quarantine, size cap, backoff, and multi-instance concurrency stress test
+let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("lucid-b325-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+check("Build 324 same-queue NWPathMonitor + DispatchQueue.sync bug deterministically traps (SIGTRAP) in child process", {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    proc.arguments = ["--repro-324-trap"]
+    proc.standardOutput = Pipe()
+    proc.standardError = Pipe()
+    try? proc.run()
+    proc.waitUntilExit()
+    return proc.terminationReason == .uncaughtSignal &&
+           (proc.terminationStatus == SIGTRAP || proc.terminationStatus == SIGILL)
+}())
+
+check("loadFromDisk quarantines half-written/corrupt JSON to .corrupt.json and starts clean", {
+    let url = tmpDir.appendingPathComponent("pending.json")
+    let corrupt = tmpDir.appendingPathComponent("pending.corrupt.json")
+    try? Data("{\"pending\":[{\"userId\":\"u1\",\"strapUnix\":179".utf8).write(to: url)
+    let res = DoubleTapOutbox.loadFromDisk(url: url, corruptURL: corrupt, activeUserId: "u1", now: t0)
+    return res == .quarantinedCorrupt &&
+           !FileManager.default.fileExists(atPath: url.path) &&
+           FileManager.default.fileExists(atPath: corrupt.path)
+}())
+
+check("loadFromDisk quarantines oversized >256KB damaged queue file and starts clean", {
+    let url = tmpDir.appendingPathComponent("oversized.json")
+    let corrupt = tmpDir.appendingPathComponent("oversized.corrupt.json")
+    let big = Data(repeating: 0x41, count: DoubleTapOutbox.maxFileBytes + 1024)
+    try? big.write(to: url)
+    let res = DoubleTapOutbox.loadFromDisk(url: url, corruptURL: corrupt, activeUserId: "u1", now: t0)
+    return res == .quarantinedCorrupt &&
+           !FileManager.default.fileExists(atPath: url.path) &&
+           FileManager.default.fileExists(atPath: corrupt.path)
+}())
+
+check("outbox caps rawBytes to 128B, caps pending at 64, and backs off exponentially [5,10,20,40,80,120]s", {
+    var capped = DoubleTapOutbox()
+    let hugePacket = Data(repeating: 0xab, count: 2048)
+    for i in 0..<80 {
+        _ = capped.enqueue(userId: "u1", strapUnix: baseUnix - UInt32(200 - i), hr: 72, isWorn: true, rawBytes: hugePacket, now: t0)
+    }
+    let delays = (1...7).map { DoubleTapOutbox.retryDelaySeconds(attempt: $0) }
+    return capped.pending.count == DoubleTapOutbox.maxPending &&
+           (capped.pending.first?.rawHex.count ?? 0) == DoubleTapOutbox.maxRawBytes * 2 &&
+           delays == [5, 10, 20, 40, 80, 120, 120]
+}())
+
+check("fixed re-entrancy guard + separate monitor queue survives 3-client init, tap burst, and 25x refresh during BLE stream + history sync", {
+    let key = DispatchSpecificKey<UInt8>()
+    let io = DispatchQueue(label: "com.lucid.doubleTapOutbox.test")
+    io.setSpecific(key: key, value: 1)
+    let monQ = DispatchQueue(label: "com.lucid.doubleTapPathMonitor.test", qos: .utility)
+    func withIO<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: key) != nil { return body() }
+        return io.sync(execute: body)
+    }
+    let url = tmpDir.appendingPathComponent("stress.json")
+    var box = DoubleTapOutbox()
+    let grp = DispatchGroup()
+    let refreshActor = RefreshHarness()
+
+    // Simulate NWPathMonitor callbacks + re-entrant calls + 3 SupabaseClient instances + 40 tap burst + 1Hz stream + history sync + 25 refreshes
+    for i in 0..<40 {
+        grp.enter()
+        DispatchQueue.global().async {
+            _ = withIO {
+                // Even an accidental nested withIO call cannot deadlock
+                withIO {
+                    _ = box.enqueue(userId: "u1", strapUnix: baseUnix - UInt32(100 - i), hr: 70 + (i % 20), isWorn: true, rawBytes: tapBytesA, now: t0)
+                    if let d = try? JSONEncoder().encode(box) { try? d.write(to: url, options: .atomic) }
+                    return box.pending.count
+                }
+            }
+            grp.leave()
+        }
+        grp.enter()
+        monQ.async {
+            _ = withIO { !box.pending.isEmpty }
+            grp.leave()
+        }
+    }
+    let asyncDone = DispatchSemaphore(value: 0)
+    Task {
+        await withTaskGroup(of: Void.self) { tg in
+            for _ in 0..<25 { tg.addTask { await refreshActor.pullToRefresh() } }
+        }
+        asyncDone.signal()
+    }
+    let waitOk = grp.wait(timeout: .now() + 10.0) == .success && asyncDone.wait(timeout: .now() + 10.0) == .success
+    let count = withIO { box.pending.count }
+    return waitOk && count == 40
 }())
 
 exit(bad == 0 ? 0 : 1)

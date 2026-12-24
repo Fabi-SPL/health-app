@@ -199,35 +199,107 @@ class SupabaseClient {
     // v192 — JSON-lines file, was a 500-row UserDefaults array: at the real ~1 push/s that held
     // 8 minutes and silently dropped the oldest reading on every new failure (10-02: "500 pending").
     private let queueKey = "lucid_offline_write_queue"
-    private var isFlushingQueue = false
-    private let queueIO = DispatchQueue(label: "com.lucid.offlineQueue")
+    private static let sharedQueueIO = DispatchQueue(label: "com.lucid.offlineQueue")
+    private static var sharedIsFlushingQueue = false
+    private static var sharedQueueCount: Int?
+    private var queueIO: DispatchQueue { Self.sharedQueueIO }
+    private var isFlushingQueue: Bool {
+        get { Self.sharedIsFlushingQueue }
+        set { Self.sharedIsFlushingQueue = newValue }
+    }
     private let queueMaxBytes = 64 * 1024 * 1024  // ~40 h of 1 Hz readings
-    private var queueCount: Int?
+    private var queueCount: Int? {
+        get { Self.sharedQueueCount }
+        set { Self.sharedQueueCount = newValue }
+    }
     private let queueURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("lucid_offline_write_queue.jsonl")
 
-    private let doubleTapIO = DispatchQueue(label: "com.lucid.doubleTapOutbox")
-    private var isFlushingDoubleTaps = false
-    private var hasPendingDoubleTapsCached = false
-    private var doubleTapRetryScheduled = false
-    private var doubleTapOutbox = DoubleTapOutbox()
-    private let doubleTapPathMonitor = NWPathMonitor()
+    private static let doubleTapQueueKey = DispatchSpecificKey<UInt8>()
+    private static let sharedDoubleTapIO: DispatchQueue = {
+        let q = DispatchQueue(label: "com.lucid.doubleTapOutbox")
+        q.setSpecific(key: doubleTapQueueKey, value: 1)
+        return q
+    }()
+    private static let doubleTapMonitorQueue = DispatchQueue(label: "com.lucid.doubleTapPathMonitor", qos: .utility)
+    private static let doubleTapPathMonitor = NWPathMonitor()
+    private static var sharedIsFlushingDoubleTaps = false
+    private static var sharedHasPendingDoubleTapsCached = false
+    private static var sharedDoubleTapRetryScheduled = false
+    private static var sharedDoubleTapDeferredUntilUnlock = false
+    private static var sharedDoubleTapLoadedOnce = false
+    private static var sharedDoubleTapHooksInstalled = false
+    private static var sharedDoubleTapConsecutiveFailures = 0
+    private static var sharedDoubleTapOutbox = DoubleTapOutbox()
+    private static weak var primaryDoubleTapClient: SupabaseClient?
+
+    private var doubleTapIO: DispatchQueue { Self.sharedDoubleTapIO }
+    private var isFlushingDoubleTaps: Bool {
+        get { Self.sharedIsFlushingDoubleTaps }
+        set { Self.sharedIsFlushingDoubleTaps = newValue }
+    }
+    private var hasPendingDoubleTapsCached: Bool {
+        get { Self.sharedHasPendingDoubleTapsCached }
+        set { Self.sharedHasPendingDoubleTapsCached = newValue }
+    }
+    private var doubleTapRetryScheduled: Bool {
+        get { Self.sharedDoubleTapRetryScheduled }
+        set { Self.sharedDoubleTapRetryScheduled = newValue }
+    }
+    private var doubleTapOutbox: DoubleTapOutbox {
+        get { Self.sharedDoubleTapOutbox }
+        set { Self.sharedDoubleTapOutbox = newValue }
+    }
     private let doubleTapOutboxURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("lucid_pending_double_taps.json")
+    private let doubleTapCorruptURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("lucid_pending_double_taps.corrupt.json")
+
+    private static func withDoubleTapIO<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: doubleTapQueueKey) != nil {
+            return body()
+        }
+        return sharedDoubleTapIO.sync(execute: body)
+    }
 
     init() {
-        doubleTapIO.sync { loadDoubleTapOutboxLocked() }
-        doubleTapPathMonitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
-            self?.flushPendingDoubleTapsIfNeeded()
+        let installHooks: Bool = Self.withDoubleTapIO {
+            if Self.primaryDoubleTapClient == nil {
+                Self.primaryDoubleTapClient = self
+            }
+            if !Self.sharedDoubleTapLoadedOnce {
+                Self.sharedDoubleTapLoadedOnce = true
+                loadDoubleTapOutboxLocked()
+            }
+            guard !Self.sharedDoubleTapHooksInstalled else { return false }
+            Self.sharedDoubleTapHooksInstalled = true
+            return true
         }
-        doubleTapPathMonitor.start(queue: doubleTapIO)
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.flushPendingDoubleTapsIfNeeded()
+        if installHooks {
+            Self.doubleTapPathMonitor.pathUpdateHandler = { path in
+                guard path.status == .satisfied else { return }
+                let client = Self.withDoubleTapIO { Self.primaryDoubleTapClient }
+                client?.flushPendingDoubleTapsIfNeeded()
+            }
+            Self.doubleTapMonitorQueue.async {
+                Self.doubleTapPathMonitor.start(queue: Self.doubleTapMonitorQueue)
+            }
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                let client = Self.withDoubleTapIO { Self.primaryDoubleTapClient }
+                client?.flushPendingDoubleTapsIfNeeded()
+            }
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                let client = Self.withDoubleTapIO { Self.primaryDoubleTapClient }
+                client?.reloadDeferredDoubleTapOutboxIfNeeded()
+            }
         }
         // Flush any queued writes from previous sessions
         Task {
@@ -236,21 +308,72 @@ class SupabaseClient {
         }
     }
 
-    private func loadDoubleTapOutboxLocked() {
-        if let data = try? Data(contentsOf: doubleTapOutboxURL),
-           let decoded = try? JSONDecoder().decode(DoubleTapOutbox.self, from: data) {
-            doubleTapOutbox = decoded
-            let dropped = doubleTapOutbox.pruneExpired(now: Date(), activeUserId: userId)
+    private func reloadDeferredDoubleTapOutboxIfNeeded() {
+        let shouldFlush: Bool = Self.withDoubleTapIO {
+            guard Self.sharedDoubleTapDeferredUntilUnlock else { return false }
+            switch DoubleTapOutbox.loadFromDisk(
+                url: doubleTapOutboxURL,
+                corruptURL: doubleTapCorruptURL,
+                activeUserId: userId,
+                now: Date()
+            ) {
+            case .deferredLocked:
+                return false
+            case .empty:
+                Self.sharedDoubleTapDeferredUntilUnlock = false
+                if !doubleTapOutbox.pending.isEmpty || !doubleTapOutbox.deliveredStrapUnix.isEmpty {
+                    saveDoubleTapOutboxLocked()
+                }
+            case .quarantinedCorrupt:
+                Self.sharedDoubleTapDeferredUntilUnlock = false
+                log("Double-tap outbox quarantined unreadable file")
+                if !doubleTapOutbox.pending.isEmpty || !doubleTapOutbox.deliveredStrapUnix.isEmpty {
+                    saveDoubleTapOutboxLocked()
+                }
+            case .loaded(let disk, _):
+                Self.sharedDoubleTapDeferredUntilUnlock = false
+                doubleTapOutbox.mergeFromDisk(disk, now: Date(), activeUserId: userId)
+                saveDoubleTapOutboxLocked()
+            }
             hasPendingDoubleTapsCached = !doubleTapOutbox.pending.isEmpty
-            if dropped > 0 { saveDoubleTapOutboxLocked() }
-        } else {
+            return hasPendingDoubleTapsCached && !isFlushingDoubleTaps
+        }
+        if shouldFlush {
+            Task { await flushPendingDoubleTaps() }
+        }
+    }
+
+    private func loadDoubleTapOutboxLocked() {
+        switch DoubleTapOutbox.loadFromDisk(
+            url: doubleTapOutboxURL,
+            corruptURL: doubleTapCorruptURL,
+            activeUserId: userId,
+            now: Date()
+        ) {
+        case .empty:
+            Self.sharedDoubleTapDeferredUntilUnlock = false
             doubleTapOutbox = DoubleTapOutbox()
             hasPendingDoubleTapsCached = false
+        case .deferredLocked:
+            Self.sharedDoubleTapDeferredUntilUnlock = true
+            doubleTapOutbox = DoubleTapOutbox()
+            hasPendingDoubleTapsCached = false
+        case .quarantinedCorrupt:
+            Self.sharedDoubleTapDeferredUntilUnlock = false
+            doubleTapOutbox = DoubleTapOutbox()
+            hasPendingDoubleTapsCached = false
+            log("Double-tap outbox quarantined unreadable file")
+        case .loaded(let decoded, let pruned):
+            Self.sharedDoubleTapDeferredUntilUnlock = false
+            doubleTapOutbox = decoded
+            hasPendingDoubleTapsCached = !doubleTapOutbox.pending.isEmpty
+            if pruned > 0 { saveDoubleTapOutboxLocked() }
         }
     }
 
     private func saveDoubleTapOutboxLocked() {
         hasPendingDoubleTapsCached = !doubleTapOutbox.pending.isEmpty
+        guard !Self.sharedDoubleTapDeferredUntilUnlock else { return }
         if doubleTapOutbox.pending.isEmpty && doubleTapOutbox.deliveredStrapUnix.isEmpty {
             try? FileManager.default.removeItem(at: doubleTapOutboxURL)
             return
@@ -266,20 +389,24 @@ class SupabaseClient {
     }
 
     func purgeDoubleTapOutbox() {
-        doubleTapIO.sync {
+        Self.withDoubleTapIO {
+            Self.sharedDoubleTapDeferredUntilUnlock = false
+            Self.sharedDoubleTapConsecutiveFailures = 0
             doubleTapOutbox.clearAll()
+            try? FileManager.default.removeItem(at: doubleTapOutboxURL)
+            try? FileManager.default.removeItem(at: doubleTapCorruptURL)
             saveDoubleTapOutboxLocked()
         }
     }
 
     func flushPendingDoubleTapsIfNeeded() {
-        let shouldFlush = doubleTapIO.sync { hasPendingDoubleTapsCached && !isFlushingDoubleTaps }
+        let shouldFlush = Self.withDoubleTapIO { hasPendingDoubleTapsCached && !isFlushingDoubleTaps }
         guard shouldFlush else { return }
         Task { await flushPendingDoubleTaps() }
     }
 
     private func scheduleDoubleTapRetry(after seconds: Double) {
-        let armed: Bool = doubleTapIO.sync {
+        let armed: Bool = Self.withDoubleTapIO {
             guard hasPendingDoubleTapsCached, !doubleTapRetryScheduled else { return false }
             doubleTapRetryScheduled = true
             return true
@@ -309,7 +436,8 @@ class SupabaseClient {
         }()
         let hr = (eventData?["hr"] as? NSNumber)?.intValue ?? (eventData?["hr"] as? Int) ?? 0
         let isWorn = (eventData?["is_worn"] as? NSNumber)?.boolValue ?? (eventData?["is_worn"] as? Bool) ?? false
-        let queuedCount: Int? = doubleTapIO.sync {
+        let queuedCount: Int?
+        if DispatchQueue.getSpecific(key: Self.doubleTapQueueKey) != nil {
             let added = doubleTapOutbox.enqueue(
                 userId: userId,
                 strapUnix: parsedUnix,
@@ -319,7 +447,20 @@ class SupabaseClient {
                 now: now
             )
             saveDoubleTapOutboxLocked()
-            return added ? doubleTapOutbox.pending.count : nil
+            queuedCount = added ? doubleTapOutbox.pending.count : nil
+        } else {
+            queuedCount = doubleTapIO.sync {
+                let added = doubleTapOutbox.enqueue(
+                    userId: userId,
+                    strapUnix: parsedUnix,
+                    hr: hr,
+                    isWorn: isWorn,
+                    rawBytes: rawBytes,
+                    now: now
+                )
+                saveDoubleTapOutboxLocked()
+                return added ? doubleTapOutbox.pending.count : nil
+            }
         }
         if let count = queuedCount {
             log("Double-tap outbox queued (pending=\(count))")
@@ -345,7 +486,7 @@ class SupabaseClient {
     }
 
     func flushPendingDoubleTaps() async {
-        let claimed: Bool = doubleTapIO.sync {
+        let claimed: Bool = Self.withDoubleTapIO {
             guard hasPendingDoubleTapsCached, !isFlushingDoubleTaps else { return false }
             isFlushingDoubleTaps = true
             return true
@@ -360,7 +501,7 @@ class SupabaseClient {
             return taskId
         }
         defer {
-            doubleTapIO.sync { isFlushingDoubleTaps = false }
+            Self.withDoubleTapIO { isFlushingDoubleTaps = false }
             if bgId != .invalid {
                 Task { @MainActor in UIApplication.shared.endBackgroundTask(bgId) }
             }
@@ -368,7 +509,7 @@ class SupabaseClient {
 
         let iso = ISO8601DateFormatter()
         while true {
-            let nextItem: PendingDoubleTap? = doubleTapIO.sync {
+            let nextItem: PendingDoubleTap? = Self.withDoubleTapIO {
                 let before = doubleTapOutbox.pending.count
                 let item = doubleTapOutbox.peekOldest(now: Date(), activeUserId: userId)
                 if doubleTapOutbox.pending.count != before {
@@ -381,16 +522,25 @@ class SupabaseClient {
             do {
                 try await ensureAuth()
             } catch {
-                scheduleDoubleTapRetry(after: 10.0)
+                let failNum: Int = Self.withDoubleTapIO {
+                    Self.sharedDoubleTapConsecutiveFailures += 1
+                    return Self.sharedDoubleTapConsecutiveFailures
+                }
+                scheduleDoubleTapRetry(after: DoubleTapOutbox.retryDelaySeconds(attempt: failNum))
                 break
             }
             guard var token = accessToken else {
-                scheduleDoubleTapRetry(after: 10.0)
+                let failNum: Int = Self.withDoubleTapIO {
+                    Self.sharedDoubleTapConsecutiveFailures += 1
+                    return Self.sharedDoubleTapConsecutiveFailures
+                }
+                scheduleDoubleTapRetry(after: DoubleTapOutbox.retryDelaySeconds(attempt: failNum))
                 break
             }
 
             if item.attempts > 0, await alreadyInsertedDoubleTap(strapUnix: item.strapUnix, token: token) {
-                let rem: Int = doubleTapIO.sync {
+                let rem: Int = Self.withDoubleTapIO {
+                    Self.sharedDoubleTapConsecutiveFailures = 0
                     doubleTapOutbox.markDelivered(strapUnix: item.strapUnix, now: Date())
                     saveDoubleTapOutboxLocked()
                     return doubleTapOutbox.pending.count
@@ -399,7 +549,7 @@ class SupabaseClient {
                 continue
             }
 
-            let activeAttempt: Int = doubleTapIO.sync {
+            let activeAttempt: Int = Self.withDoubleTapIO {
                 let updated = doubleTapOutbox.recordAttemptStarted(strapUnix: item.strapUnix)
                 saveDoubleTapOutboxLocked()
                 return updated?.attempts ?? (item.attempts + 1)
@@ -448,21 +598,24 @@ class SupabaseClient {
 
             switch DoubleTapOutbox.classifyHTTPStatus(statusCode) {
             case .delivered:
-                let rem: Int = doubleTapIO.sync {
+                let rem: Int = Self.withDoubleTapIO {
+                    Self.sharedDoubleTapConsecutiveFailures = 0
                     doubleTapOutbox.markDelivered(strapUnix: item.strapUnix, now: Date())
                     saveDoubleTapOutboxLocked()
                     return doubleTapOutbox.pending.count
                 }
                 log("Double-tap outbox delivered (remaining=\(rem))")
             case .dropPermanentFailure:
-                let rem: Int = doubleTapIO.sync {
+                let rem: Int = Self.withDoubleTapIO {
+                    Self.sharedDoubleTapConsecutiveFailures = 0
                     doubleTapOutbox.dropEntry(strapUnix: item.strapUnix)
                     saveDoubleTapOutboxLocked()
                     return doubleTapOutbox.pending.count
                 }
                 log("Double-tap outbox dropped permanent HTTP \(statusCode) (remaining=\(rem))")
             case .reauthAndRetry, .retryLater:
-                let delay = min(45.0, 5.0 * pow(3.0, Double(min(max(activeAttempt - 1, 0), 2))))
+                Self.withDoubleTapIO { Self.sharedDoubleTapConsecutiveFailures += 1 }
+                let delay = DoubleTapOutbox.retryDelaySeconds(attempt: activeAttempt)
                 scheduleDoubleTapRetry(after: delay)
                 return
             }

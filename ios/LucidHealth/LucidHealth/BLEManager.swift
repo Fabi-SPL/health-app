@@ -51,6 +51,7 @@ class BLEManager: NSObject, ObservableObject {
     private var isNapAlarmRinging: Bool = false
     private var lastNapPollAt: Date = .distantPast
     static let deliveredPartnerTouchIdsKey = "lucid_delivered_partner_touch_ids"
+    private let partnerTouchLock = NSLock()
     private var lastPartnerTouchPollAt: Date = .distantPast
     private var partnerTouchPollInFlight: Bool = false
     private var lastLivePulseAt: Date? = nil
@@ -4190,11 +4191,12 @@ extension BLEManager: CBPeripheralDelegate {
 
     private func handleDoubleTap(_ packet: WhoopPacket) {
         let now = Date()
+        let quietUntilSnap = partnerMotorQuietUntilSnapshot()
         switch DoubleTapRouter.route(
             isDownloadingHistory: isDownloadingHistory,
             isAlarmRinging: isAlarmRinging,
             lastAlarmSilenceAt: doubleTapDebounce == .distantPast ? nil : doubleTapDebounce,
-            partnerMotorQuietUntil: partnerMotorQuietUntil == .distantPast ? nil : partnerMotorQuietUntil,
+            partnerMotorQuietUntil: quietUntilSnap,
             rawData: packet.data,
             now: now
         ) {
@@ -5365,20 +5367,41 @@ extension BLEManager: CBPeripheralDelegate {
         )
     }
 
+    private func partnerMotorQuietUntilSnapshot() -> Date? {
+        partnerTouchLock.lock()
+        defer { partnerTouchLock.unlock() }
+        return partnerMotorQuietUntil == .distantPast ? nil : partnerMotorQuietUntil
+    }
+
     private func cancelPartnerTouchSequence(stopMotor: Bool) {
-        partnerTouchWorkItems.forEach { $0.cancel() }
+        partnerTouchLock.lock()
+        let items = partnerTouchWorkItems
         partnerTouchWorkItems.removeAll()
         partnerMotorQuietUntil = .distantPast
+        partnerTouchLock.unlock()
+        items.forEach { $0.cancel() }
         if stopMotor { forceStopHaptics() }
     }
 
+    private func deliveredPartnerTouchSnapshot() -> Set<String> {
+        partnerTouchLock.lock()
+        defer { partnerTouchLock.unlock() }
+        return Set(deliveredPartnerTouchOrder)
+    }
+
     private func recordDeliveredPartnerTouch(_ id: String) {
+        partnerTouchLock.lock()
+        var snapshotToSave: [String]? = nil
         if !deliveredPartnerTouchOrder.contains(id) {
             deliveredPartnerTouchOrder.append(id)
             if deliveredPartnerTouchOrder.count > 64 {
                 deliveredPartnerTouchOrder.removeFirst(deliveredPartnerTouchOrder.count - 64)
             }
-            UserDefaults.standard.set(deliveredPartnerTouchOrder, forKey: Self.deliveredPartnerTouchIdsKey)
+            snapshotToSave = deliveredPartnerTouchOrder
+        }
+        partnerTouchLock.unlock()
+        if let snapshotToSave {
+            UserDefaults.standard.set(snapshotToSave, forKey: Self.deliveredPartnerTouchIdsKey)
         }
     }
 
@@ -5415,7 +5438,7 @@ extension BLEManager: CBPeripheralDelegate {
         let verdict = PartnerTouchGate.evaluateDelivery(
             touchId: touch.id,
             requestedAt: touch.requestedAt,
-            alreadyDeliveredIds: Set(deliveredPartnerTouchOrder),
+            alreadyDeliveredIds: deliveredPartnerTouchSnapshot(),
             isStreaming: connectionState == .streaming,
             hasWritableStrap: peripheral != nil && cmdToStrap != nil,
             isWorn: isWorn,
@@ -5438,9 +5461,13 @@ extension BLEManager: CBPeripheralDelegate {
         let windows = touch.kind.pulseWindows
         guard let first = windows.first else { return }
         cancelPartnerTouchSequence(stopMotor: false)
+        partnerTouchLock.lock()
         partnerMotorQuietUntil = now.addingTimeInterval(touch.kind.selfMotorQuietSec)
+        partnerTouchLock.unlock()
         guard writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true) else {
+            partnerTouchLock.lock()
             partnerMotorQuietUntil = .distantPast
+            partnerTouchLock.unlock()
             return
         }
         recordDeliveredPartnerTouch(touch.id)
@@ -5449,7 +5476,9 @@ extension BLEManager: CBPeripheralDelegate {
 
         func scheduleStep(after sec: Double, _ block: @escaping () -> Void) {
             let item = DispatchWorkItem(block: block)
+            partnerTouchLock.lock()
             partnerTouchWorkItems.append(item)
+            partnerTouchLock.unlock()
             bleQueue.asyncAfter(deadline: .now() + sec, execute: item)
         }
 

@@ -9,6 +9,11 @@ on:
     branches: ['redesign/**']
     paths-ignore: ['ios/Fabi/**', 'partner/**', '.github/workflows/fabi-app.yml']
   workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub macOS runner label
+        type: string
+        default: ''
 
 concurrency:
   group: redesign-check-${{ github.ref }}
@@ -16,8 +21,8 @@ concurrency:
 
 jobs:
   screens:
-    runs-on: macos-15
-    timeout-minutes: 50
+    runs-on: ${{ inputs.runner || vars.FABI_RUNNER || 'macos-15' }}
+    timeout-minutes: 80
 
     steps:
       - name: Checkout
@@ -115,7 +120,7 @@ jobs:
           grep -E "warning:.*(Views/|DesignSystem)" build.log | sort -u | head -30 || true
           echo "BUILD OK"
 
-      - name: Boot, install, screenshot every screen
+      - name: Boot, install, verify launch & 324 upgrade survival, and screenshot every screen
         env:
           REACHABLE: ${{ steps.reach.outputs.reachable }}
         run: |
@@ -128,6 +133,64 @@ jobs:
           xcrun simctl install "$UDID" "$APP"
           DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data)
           mkdir -p shots applogs
+
+          echo "=== Lifecycle Gate 1: Full cold launch (no -LucidScreen, real BLEManager + AppDelegate + NWPathMonitor) ==="
+          rm -f ~/Library/Logs/DiagnosticReports/*LucidHealth* 2>/dev/null || true
+          xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          xcrun simctl launch --stdout="$PWD/applogs/cold-launch.log" --stderr="$PWD/applogs/cold-launch.log" "$UDID" "$BUNDLE"
+          sleep 6
+          ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep -c "$BUNDLE" || true)
+          [ "$ALIVE" != "0" ] || { echo "::error::Cold launch crashed within 6s"; tail -60 "$PWD/applogs/cold-launch.log" || true; exit 1; }
+          echo "ok   cold launch survived 6s (ALIVE=$ALIVE)"
+
+          echo "=== Lifecycle Gate 2: Upgrade over corrupt 324 outbox + existing offline HR queue ==="
+          xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          APPSUP="$DATA/Library/Application Support"
+          mkdir -p "$APPSUP"
+          printf '{"pending":[{"userId":"broken-half-written' > "$APPSUP/lucid_pending_double_taps.json"
+          printf '{"endpoint":"realtime_health","ts":1798060000,"body":{"heart_rate":72}}\n' > "$APPSUP/lucid_offline_write_queue.jsonl"
+          xcrun simctl launch --stdout="$PWD/applogs/corrupt-upgrade.log" --stderr="$PWD/applogs/corrupt-upgrade.log" "$UDID" "$BUNDLE"
+          sleep 6
+          ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep -c "$BUNDLE" || true)
+          [ "$ALIVE" != "0" ] || { echo "::error::Upgrade over corrupt outbox crashed"; tail -60 "$PWD/applogs/corrupt-upgrade.log" || true; exit 1; }
+          [ -f "$APPSUP/lucid_pending_double_taps.corrupt.json" ] || { echo "::error::Corrupt outbox was not moved aside to .corrupt.json"; exit 1; }
+          [ ! -f "$APPSUP/lucid_pending_double_taps.json" ] || { echo "::error::Damaged outbox file remained active"; exit 1; }
+          [ -f "$APPSUP/lucid_offline_write_queue.jsonl" ] || { echo "::error::Existing offline HR queue was lost"; exit 1; }
+          rm -f "$APPSUP/lucid_pending_double_taps.corrupt.json" "$APPSUP/lucid_offline_write_queue.jsonl"
+          echo "ok   corrupt 324 outbox quarantined & offline HR queue preserved (ALIVE=$ALIVE)"
+
+          echo "=== Lifecycle Gate 3: Upgrade over 12 queued 324 double-taps + background/foreground relaunch ==="
+          xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          NOW_S=$(date +%s)
+          python3 - "$APPSUP/lucid_pending_double_taps.json" "$NOW_S" <<'PY'
+          import json, sys
+          out_path, now_s = sys.argv[1], int(sys.argv[2])
+          pending = [{
+              "userId": "",
+              "strapUnix": now_s - (120 - i * 5),
+              "hr": 74 + (i % 6),
+              "isWorn": True,
+              "rawHex": "0079f42b6bd8610000",
+              "capturedAtUnix": float(now_s - (120 - i * 5)),
+              "attempts": 0
+          } for i in range(12)]
+          with open(out_path, "w") as f:
+              json.dump({"pending": pending, "deliveredStrapUnix": []}, f)
+          PY
+          xcrun simctl launch --stdout="$PWD/applogs/burst-upgrade.log" --stderr="$PWD/applogs/burst-upgrade.log" "$UDID" "$BUNDLE"
+          sleep 4
+          xcrun simctl spawn "$UDID" notifyutil -p com.apple.UIKit.applicationWillEnterForeground >/dev/null 2>&1 || true
+          xcrun simctl launch "$UDID" "com.apple.Preferences" >/dev/null 2>&1 || true
+          sleep 2
+          xcrun simctl launch "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          sleep 4
+          ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep -c "$BUNDLE" || true)
+          [ "$ALIVE" != "0" ] || { echo "::error::Populated 12-tap outbox + background/foreground transition crashed"; tail -60 "$PWD/applogs/burst-upgrade.log" || true; exit 1; }
+          rm -f "$APPSUP/lucid_pending_double_taps.json"
+          CRASH_REPORTS=$(ls ~/Library/Logs/DiagnosticReports/*LucidHealth* 2>/dev/null | wc -l | tr -d ' ')
+          [ "$CRASH_REPORTS" = "0" ] || { echo "::error::DiagnosticReports recorded $CRASH_REPORTS crash(es)"; ls -la ~/Library/Logs/DiagnosticReports/*LucidHealth*; exit 1; }
+          echo "ok   12-tap outbox flush + background/foreground relaunch survived with 0 DiagnosticReports"
+
           FAIL=""
           EXTRA=""
           # SOFT=1: a server screen shot without the server, kept only as a layout check.
