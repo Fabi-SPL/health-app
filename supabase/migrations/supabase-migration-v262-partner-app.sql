@@ -899,5 +899,31 @@ begin
   end case;
 end $$;
 
+-- Part eight: her taps go after 30 days, the way the privacy page says it. The ping sender asks this function all day, so it cleans up on the way.
+create or replace function public.partner_pings_due() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; h record; r timestamptz; loc timestamp := now() at time zone 'Europe/Berlin'; nd date;
+begin
+  for l in select * from partner_app.link where revoked_at is null and paused_at is null loop
+    nd := (loc + interval '5 hours')::date;
+    if l.ping_asleep and not (l.hidden && array['sleep', 'times']) and (extract(hour from loc) >= 21 or extract(hour from loc) < 7) and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'asleep' and night = nd) and partner_app.fell_asleep(l.owner) then
+      insert into partner_app.pings (partner, kind, night) values (l.partner, 'asleep', nd) on conflict do nothing;
+    end if;
+    if l.ping_rough and not ('sleep' = any(l.hidden)) then
+      for h in select m.metric_date, m.sleep_end, m.deep_sleep_min + m.light_sleep_min + m.rem_sleep_min mins from public.health_metrics m where m.user_id = l.owner and m.metric_date >= loc::date - 1 and m.night_data = 'complete' and m.sleep_end is not null
+          and coalesce(m.excluded, false) = false and not exists (select 1 from partner_app.pings p where p.partner = l.partner and p.kind = 'rough' and p.night = m.metric_date) loop
+        r := greatest(partner_app.rough_due(h.sleep_end, l.rough_at, l.tz), h.sleep_end + interval '30 minutes');
+        if h.mins < l.rough_under_min and now() between r and r + interval '2 hours' and not (partner_app.sleep_now(l.owner)).asleep then
+          insert into partner_app.pings (partner, kind, night) values (l.partner, 'rough', h.metric_date) on conflict do nothing;
+        end if;
+      end loop;
+    end if;
+  end loop;
+  update partner_app.pings set done_at = now(), outcome = 'expired' where done_at is null and created_at < now() - case kind when 'back' then interval '10 minutes' when 'asleep' then interval '30 minutes' else interval '2 hours' end;
+  delete from partner_app.pings where created_at < now() - interval '30 days';
+  delete from partner_app.touches where sent_at < now() - interval '30 days';
+  return coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'kind', p.kind, 'token', d.push_token, 'env', d.push_env) order by p.created_at) from partner_app.pings p join partner_app.link k on k.partner = p.partner and k.revoked_at is null and k.paused_at is null
+    left join partner_app.devices d on d.partner = p.partner where p.done_at is null), '[]');
+end $$;
+
 notify pgrst, 'reload schema';
 commit;
