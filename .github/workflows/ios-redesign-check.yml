@@ -361,7 +361,7 @@ jobs:
           done
           LEFT=$(wc -l < "$Q" | tr -d ' ')
           [ "$LEFT" -ge 72000 ] || { echo "::error::backlog shrank from 72000 to $LEFT with no server in reach"; exit 1; }
-          CRASHES=$(ls ~/Library/Logs/DiagnosticReports/*LucidHealth* 2>/dev/null | wc -l | tr -d ' ')
+          CRASHES=$(find ~/Library/Logs/DiagnosticReports -name '*LucidHealth*' 2>/dev/null | wc -l | tr -d ' ' || true)
           [ "$CRASHES" = "0" ] || { echo "::error::$CRASHES crash report(s) from the Release build"; exit 1; }
           echo "ok   Release build: two cold launches, backlog kept, 0 crash reports"
 
