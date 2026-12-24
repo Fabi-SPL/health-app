@@ -99,7 +99,7 @@ jobs:
           RT=$(xcrun simctl list runtimes -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=process.arch==="x64"?"x86_64":"arm64";console.log(JSON.parse(s).runtimes.filter(r=>r.isAvailable&&r.platform==="iOS"&&(!r.supportedArchitectures||r.supportedArchitectures.includes(a))).sort((a,b)=>a.version.localeCompare(b.version,undefined,{numeric:true})).at(-1).identifier)})')
           echo "runtime $RT on $(uname -m), $(sysctl -n hw.ncpu) cores"
           echo "ID=$(xcrun simctl create ${{ matrix.phone }} com.apple.CoreSimulator.SimDeviceType.${{ matrix.type }} "$RT")" >> "$GITHUB_ENV"
-          (nohup node partner/stand.mjs 7430 > /tmp/stand.log 2>&1 &); sleep 2; curl -fsS http://127.0.0.1:7430/up
+          (nohup node partner/stand.mjs 7430 > /tmp/stand.log 2>&1 &); curl -fsS --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:7430/up || { cat /tmp/stand.log; exit 1; }
           mkdir -p /tmp/shots
       - name: Which tests
         # a line "only: testSampleTap testStopped" in the message of a branch commit runs just those on the tall phone
@@ -115,7 +115,10 @@ jobs:
           # a test that fails gets one second try, because these machines stall for minutes now and then. Failing twice counts
           R=0; date; xcrun simctl boot $ID || true; perl -e "alarm 780; exec @ARGV" xcrun simctl bootstatus $ID | tail -4; date
           xcrun simctl status_bar $ID override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 || true
-          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$ID" -derivedDataPath /tmp/dd -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 $TESTS > /tmp/tests.log 2>&1 || R=$?
+          go() { R=0; xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$ID" -derivedDataPath /tmp/dd -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 $TESTS >> /tmp/tests.log 2>&1 || R=$?; }
+          go
+          # a stalled machine can give up before the first screen test starts, then nothing was tested: start once more
+          if [ $R != 0 ] && ! grep -q "ScreensTests .*started" /tmp/tests.log; then echo "no screen test started, once more"; xcrun simctl shutdown $ID || true; xcrun simctl boot $ID || true; perl -e "alarm 600; exec @ARGV" xcrun simctl bootstatus $ID | tail -1; go; fi
           grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tests.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
           exit $R
       - name: A ping on the lock screen
