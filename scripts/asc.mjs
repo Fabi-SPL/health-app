@@ -239,12 +239,14 @@ const CMDS = {
 
   async testers() {
     for (const t of await all('/v1/betaTesters?limit=200')) {
-      row(t.id, t.attributes.email, '|', t.attributes.state)
+      row(t.id, t.attributes.state)
     }
   },
 
+  // a tester is only ever printed as a state, never with a name or a mail address
   async raw(method, path, body) {
-    console.log(JSON.stringify(await api(method.toUpperCase(), path, body ? JSON.parse(body) : undefined), null, 2))
+    const quiet = (k, v) => v?.type === 'betaTesters' ? { type: v.type, id: v.id, attributes: { state: v.attributes?.state } } : v
+    console.log(JSON.stringify(await api(method.toUpperCase(), path, body ? JSON.parse(body) : undefined), quiet, 2))
   },
 }
 
