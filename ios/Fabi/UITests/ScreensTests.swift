@@ -20,7 +20,9 @@ final class ScreensTests: XCTestCase {
         launch(["fresh": "YES"].merging(more) { $1 })
         let f = app.textFields["code"]
         XCTAssertTrue(f.waitForExistence(timeout: 45), file: file, line: line)
-        f.tap(); f.typeText(code + "\n")
+        f.tap(); f.typeText(code + "\n"); getIn()
+    }
+    private func getIn() {
         // a stalled test machine took a minute here once: wait for whichever page comes, not for one of them
         let ask = app.buttons["not-now"], end = Date().addingTimeInterval(120)
         while Date() < end, !ask.exists, !app.buttons["heart"].exists, !app.buttons["new-code"].exists { Thread.sleep(forTimeInterval: 0.5) }
@@ -29,6 +31,12 @@ final class ScreensTests: XCTestCase {
     private func reads(_ id: String, _ text: String, _ wait: Double = 45, file: StaticString = #filePath, line: UInt = #line) {
         let e = app.descendants(matching: .any).matching(identifier: id).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
         XCTAssertTrue(e.waitForExistence(timeout: wait), "\(id) does not say \(text)", file: file, line: line)
+    }
+
+    // the buzz line stands for 8 seconds, a stalled machine can look later. "No tap back yet" comes only after a buzz
+    private func buzzed(file: StaticString = #filePath, line: UInt = #line) {
+        let e = app.descendants(matching: .any).matching(identifier: "felt").matching(NSPredicate(format: "label CONTAINS 'His wrist buzzed' OR label CONTAINS 'No tap back yet'")).firstMatch
+        XCTAssertTrue(e.waitForExistence(timeout: 45), "felt does not say that his wrist buzzed", file: file, line: line)
     }
 
     // a phone whose clock is ten minutes off signs with the wrong time: the door says so and the app gets in all the same
@@ -74,7 +82,7 @@ final class ScreensTests: XCTestCase {
         signIn("GOODDAY001")
         reads("line", "Up since"); reads("clock", "His time"); reads("ring-Sleep", "7:29", 45); shot("live-now")
         app.buttons["heart"].tap()
-        reads("felt", "His wrist buzzed", 25); shot("live-buzzed")
+        buzzed(); shot("live-buzzed")
         reads("felt", "He tapped back", 70); shot("live-back")
         // the note stands for 4 seconds, a slow simulator can look too late once
         let soon = app.descendants(matching: .any).matching(identifier: "felt").matching(NSPredicate(format: "label CONTAINS 'Give it a moment'")).firstMatch
@@ -99,6 +107,14 @@ final class ScreensTests: XCTestCase {
         f.tap(); f.typeText("abc\n"); reads("code-note", "10 letters")
         f.tap(); f.typeText("defghj2\n"); reads("code-note", "does not work"); shot("welcome-wrong")
         XCTAssertFalse(app.buttons["tab-Now"].exists)
+    }
+    // the server takes her code and says nothing, twice: the wheel has to end in a clear line, and the next try gets in
+    func testSignInHangs() {
+        launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 45)); f.tap(); f.typeText("HANGING001\n")
+        Thread.sleep(forTimeInterval: 3); shot("welcome-waiting")
+        reads("code-note", "No answer right now", 120); shot("welcome-no-answer")
+        XCTAssertTrue(app.buttons["open"].isEnabled, "she can try again"); app.buttons["open"].tap(); getIn()
+        reads("line", "Up since")
     }
     func testAskPings() {
         launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 45)); f.tap(); f.typeText("GOODDAY002\n")
@@ -125,7 +141,7 @@ final class ScreensTests: XCTestCase {
     // he switched numbers off for her: every place says so, the heart still goes out
     func testAllPrivate() {
         signIn("HIDDEN0001"); reads("line", "Awake"); reads("ring-Sleep", "Private"); reads("ring-Strain", "Private"); reads("felt", "Tap his heart"); shot("private-now")
-        app.buttons["heart"].tap(); reads("felt", "His wrist buzzed", 25)
+        app.buttons["heart"].tap(); buzzed()
         app.buttons["tab-Sleep"].tap(); XCTAssertTrue(app.descendants(matching: .any)["empty"].waitForExistence(timeout: 45)); shot("private-sleep"); app.buttons["tab-Day"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("private-day")
     }
     func testSomePrivate() {
