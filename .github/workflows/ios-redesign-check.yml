@@ -22,7 +22,7 @@ concurrency:
 jobs:
   screens:
     runs-on: ${{ inputs.runner || vars.FABI_RUNNER || 'macos-15' }}
-    timeout-minutes: 80
+    timeout-minutes: 100
 
     steps:
       - name: Checkout
@@ -201,11 +201,14 @@ jobs:
             sleep 1
             SIMCTL_CHILD_TZ=Europe/Berlin SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl launch --stdout="$PWD/applogs/$NAME.log" --stderr="$PWD/applogs/$NAME.log" "$UDID" "$BUNDLE" -LucidScreen "$ARG" $EXTRA >/dev/null
             sleep "$WAIT"
+            # A cold Intel runner blocked the first launch for 17 s (run 51584059753): wait for the app's own marker, 60 s at most.
+            LATE=0
+            while [ ! -f "$DATA/Documents/lucid-screen-$ARG.ok" ] && [ "$LATE" -lt 60 ]; do sleep 3; LATE=$((LATE + 3)); done
             xcrun simctl io "$UDID" screenshot "shots/$NAME.png" >/dev/null 2>&1
             SIZE=$(stat -f%z "shots/$NAME.png")
             ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep -c "$BUNDLE" || true)
             MARK=no; [ -f "$DATA/Documents/lucid-screen-$ARG.ok" ] && MARK=yes
-            echo "$NAME: ${SIZE} bytes, running=$ALIVE, rendered=$MARK"
+            echo "$NAME: ${SIZE} bytes, running=$ALIVE, rendered=$MARK, extra_wait=${LATE}s"
             if [ -n "$SOFT" ] && [ "$ALIVE" != "0" ]; then
               echo "$NAME: layout check only (no server)"
             elif [ "$ALIVE" = "0" ] || [ "$MARK" = "no" ] || [ "$SIZE" -lt 60000 ]; then
@@ -314,6 +317,53 @@ jobs:
           path: shots/*.png
           retention-days: 1
           if-no-files-found: ignore
+
+      # The phone gets the Release build, the screenshots use Debug. No picture here: this build carries the real login.
+      - name: Release build, cold launch with a 20 h upload backlog
+        if: always() && steps.reach.outputs.reachable == '0' && env.UDID != ''
+        working-directory: ios/LucidHealth
+        run: |
+          set -o pipefail
+          BUNDLE=com.fabi.lucidhealth
+          xcodebuild build \
+            -project LucidHealth.xcodeproj -scheme LucidHealth -configuration Release \
+            -destination "id=${UDID}" -derivedDataPath $RUNNER_TEMP/DDR \
+            ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+            ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS=NO SWIFT_VERSION=5.0 \
+            -skipPackagePluginValidation -skipMacroValidation \
+            > release.log 2>&1 || { grep -E "error:|fatal error" release.log | sort -u | head -40; tail -20 release.log; exit 1; }
+          APP=$(find $RUNNER_TEMP/DDR/Build/Products/Release-iphonesimulator -maxdepth 1 -name "LucidHealth.app" | head -1)
+          [ -n "$APP" ] || { echo "::error::no Release .app built"; exit 1; }
+          xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          xcrun simctl install "$UDID" "$APP"
+          DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data)
+          Q="$DATA/Library/Application Support/lucid_offline_write_queue.jsonl"
+          mkdir -p "$DATA/Library/Application Support"
+          rm -f ~/Library/Logs/DiagnosticReports/*LucidHealth* 2>/dev/null || true
+          # Made-up rows for a user that does not exist, so the server would refuse them even if it were in reach.
+          python3 - "$Q" <<'PY'
+          import json, sys, time
+          now = int(time.time())
+          with open(sys.argv[1], "w") as f:
+              for i in range(72000):
+                  t = now - 72000 + i
+                  f.write(json.dumps({"endpoint": "realtime_health", "ts": t, "body": {"user_id": "00000000-0000-0000-0000-000000000000", "heart_rate": 60 + i % 40, "source": "whoop_ble", "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))}}) + "\n")
+          PY
+          for ROUND in 1 2; do
+            xcrun simctl launch "$UDID" "$BUNDLE" > pid.txt
+            PID=$(awk '{print $NF}' pid.txt)
+            sleep 40
+            ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep "$BUNDLE" | awk '{print $1}' | head -1)
+            [ "$ALIVE" = "$PID" ] || { echo "::error::Release launch $ROUND did not survive 40 s (pid $PID, now ${ALIVE:-gone})"; exit 1; }
+            echo "ok   Release launch $ROUND alive after 40 s, $(ps -o rss= -p "$PID" | awk '{printf "%d MB", $1/1024}'), backlog $(wc -l < "$Q" | tr -d ' ') rows"
+            xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+            sleep 2
+          done
+          LEFT=$(wc -l < "$Q" | tr -d ' ')
+          [ "$LEFT" -ge 72000 ] || { echo "::error::backlog shrank from 72000 to $LEFT with no server in reach"; exit 1; }
+          CRASHES=$(ls ~/Library/Logs/DiagnosticReports/*LucidHealth* 2>/dev/null | wc -l | tr -d ' ')
+          [ "$CRASHES" = "0" ] || { echo "::error::$CRASHES crash report(s) from the Release build"; exit 1; }
+          echo "ok   Release build: two cold launches, backlog kept, 0 crash reports"
 
       - name: Fail on a blank or crashed screen
         if: env.SCREEN_FAIL == '1'
