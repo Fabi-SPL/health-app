@@ -20,13 +20,20 @@ final class ScreensTests: XCTestCase {
         launch(["fresh": "YES"].merging(more) { $1 })
         let f = app.textFields["code"]
         XCTAssertTrue(f.waitForExistence(timeout: 45), file: file, line: line)
-        f.tap(); f.typeText(code + "\n"); getIn()
+        f.tap(); f.typeText(code)
+        // a machine that just started can swallow letters: look at the field before Open, type once more if some are missing
+        let want = code.prefix(5) + " " + code.suffix(5), full = NSPredicate(format: "value == %@", String(want))
+        if XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: full, object: f)], timeout: 20) != .completed {
+            let held = f.value as? String ?? ""; print("CODE FIELD held '\(held)' instead of '\(want)'")
+            f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12) + code)
+        }
+        f.typeText("\n"); getIn()
     }
     private func getIn() {
         // a stalled test machine took a minute here once: wait for whichever page comes, not for one of them
         let ask = app.buttons["not-now"], end = Date().addingTimeInterval(120)
         while Date() < end, !ask.exists, !app.buttons["heart"].exists, !app.buttons["new-code"].exists { Thread.sleep(forTimeInterval: 0.5) }
-        if ask.exists { ask.tap() }
+        if ask.exists { ask.tap() } else if app.textFields["code"].exists { print("STILL AT THE CODE: field '\(app.textFields["code"].value ?? "")', note '\(app.staticTexts["code-note"].label)'") }
     }
     private func reads(_ id: String, _ text: String, _ wait: Double = 45, file: StaticString = #filePath, line: UInt = #line) {
         let e = app.descendants(matching: .any).matching(identifier: id).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
