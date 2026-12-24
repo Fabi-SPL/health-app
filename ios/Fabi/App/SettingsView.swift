@@ -116,7 +116,7 @@ struct SettingsView: View {
     }
     private func ping(_ a: String, _ b: String, _ when: String) -> some View {
         HStack(spacing: 11) {
-            RoundedRectangle(cornerRadius: 10).fill(Look.heart).frame(width: 40, height: 40).overlay { HeartShape().fill(.white).frame(width: 22, height: 22) }
+            Image("Collar").resizable().frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 10)).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) { Text(a).type(15, .semibold); Text(b).type(15, .regular, Color(0xE4DEE8)) }
             Spacer(minLength: 0)
             Text(when).type(13, .regular, Color(0xC9C2D2)).frame(maxHeight: .infinity, alignment: .top)
