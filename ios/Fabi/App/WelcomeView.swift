@@ -20,6 +20,7 @@ struct WelcomeView: View {
     @Environment(AppModel.self) private var m
     let room: Room
     @FocusState private var typing: Bool
+    @State private var byHand = false   // only when his link does not open the app
 
     var body: some View {
         @Bindable var m = m
@@ -30,14 +31,20 @@ struct WelcomeView: View {
             Text("How he is, right now.").type(17, .medium, Look.soft)
             Spacer(minLength: 20)
             VStack(alignment: .leading, spacing: 10) {
-                Text("The code he sent you").type(15, .medium, Look.soft).padding(.leading, 4)
-                TextField("", text: Binding(get: { shown(m.code) }, set: { m.code = Words.code($0) }), prompt: Text("XXXXX XXXXX").foregroundStyle(Color(0x6B555C)))
-                    .font(.system(size: 24, weight: .semibold, design: .monospaced)).foregroundStyle(.white).multilineTextAlignment(.center)
-                    .textInputAutocapitalization(.characters).autocorrectionDisabled().keyboardType(.asciiCapable).textContentType(.oneTimeCode).submitLabel(.go).focused($typing)
-                    .onSubmit { m.signIn() }.accessibilityIdentifier("code").accessibilityLabel("Your code")
-                    .frame(height: 62).background(Look.card, in: .rect(cornerRadius: 18))
-                Text(m.codeNote ?? " ").type(15, .medium, Look.pink).fixedSize(horizontal: false, vertical: true).padding(.leading, 4).accessibilityIdentifier("code-note")
-                MainButton("Open", busy: m.busy) { typing = false; m.signIn() }.accessibilityIdentifier("open")
+                if byHand {
+                    Text("The letters under his link").type(15, .medium, Look.soft).padding(.leading, 4)
+                    TextField("", text: Binding(get: { shown(m.code) }, set: { m.code = Words.code($0) }), prompt: Text("XXXXX XXXXX").foregroundStyle(Color(0x6B555C)))
+                        .font(.system(size: 24, weight: .semibold, design: .monospaced)).foregroundStyle(.white).multilineTextAlignment(.center)
+                        .textInputAutocapitalization(.characters).autocorrectionDisabled().keyboardType(.asciiCapable).textContentType(.oneTimeCode).submitLabel(.go).focused($typing)
+                        .onSubmit { m.signIn() }.accessibilityIdentifier("code").accessibilityLabel("Your code")
+                        .frame(height: 62).background(Look.card, in: .rect(cornerRadius: 18))
+                } else {
+                    Text(m.busy ? "Letting you in" : "Tap the link he sent you").type(24, .bold).tracking(-0.4).frame(maxWidth: .infinity).accessibilityIdentifier("tap-link")
+                    Text("It opens this app and lets this phone in.").type(16, .medium, Look.soft).frame(maxWidth: .infinity)
+                }
+                Text(m.codeNote ?? " ").type(15, .medium, Look.pink).multilineTextAlignment(byHand ? .leading : .center).frame(maxWidth: .infinity, alignment: byHand ? .leading : .center).fixedSize(horizontal: false, vertical: true).padding(.leading, 4).accessibilityIdentifier("code-note")
+                if byHand || m.busy || m.code.count == 10 { MainButton(byHand ? "Open" : "Try again", busy: m.busy) { typing = false; m.signIn() }.accessibilityIdentifier("open") }
+                else { Button { byHand = true; typing = true } label: { Text("The link does not open").type(16, .medium, Look.soft).frame(height: 56).frame(maxWidth: .infinity).contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityIdentifier("by-hand") }
             }
             Button { typing = false; m.startSample() } label: { Text("Look around with sample days").type(16, .medium, Look.soft).frame(height: 52).frame(maxWidth: .infinity).contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityIdentifier("sample").padding(.top, 6)
         }
@@ -79,9 +86,9 @@ struct StoppedView: View {
             Spacer()
             Mark(size: 110, color: Color(0x3E3338))
             Text("He stopped sharing").type(30, .bold).tracking(-0.6).padding(.top, 22)
-            Text("Nothing of his is on this phone. If he starts again, he sends you a new code.").type(17, .regular, Look.soft).multilineTextAlignment(.center).padding(.top, 8)
+            Text("Nothing of his is on this phone. If he starts again, he sends you a new link.").type(17, .regular, Look.soft).multilineTextAlignment(.center).padding(.top, 8)
             Spacer()
-            MainButton("I have a new code") { m.signOut() }.accessibilityIdentifier("new-code")
+            MainButton("I have a new link") { m.signOut() }.accessibilityIdentifier("new-code")
         }.padding(.horizontal, 24).padding(.top, room.top).padding(.bottom, room.bottom + 24).frame(width: room.w, height: room.h).background(Look.nowBack)
     }
 }

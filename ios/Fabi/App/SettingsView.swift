@@ -135,12 +135,12 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             if m.isSample {
                 Text("These are sample days, not his real ones.").type(14, .regular, Color(0xA38C93)).padding(.top, 16)
-                wide("Enter your code", "enter-code") { m.endSample() }
+                wide("Leave the sample days", "enter-code") { m.endSample() }
             } else {
                 wide("What this app sees", "privacy") { if let u = URL(string: Door.address + "/privacy") { openURL(u) } }
                 line.frame(height: 1)
                 wide("Sign out", "sign-out", Look.pink) { sure = true }
-                    .confirmationDialog("Sign out on this phone?", isPresented: $sure, titleVisibility: .visible) { Button("Sign out", role: .destructive) { m.signOut() } } message: { Text("You need a new code from him to get back in.") }
+                    .confirmationDialog("Sign out on this phone?", isPresented: $sure, titleVisibility: .visible) { Button("Sign out", role: .destructive) { m.signOut() } } message: { Text("You need a new link from him to get back in.") }
             }
         }.background(box, in: .rect(cornerRadius: 20))
     }

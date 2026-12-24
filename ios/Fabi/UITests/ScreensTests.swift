@@ -18,8 +18,7 @@ final class ScreensTests: XCTestCase {
     }
     private func signIn(_ code: String, _ more: [String: String] = [:], file: StaticString = #filePath, line: UInt = #line) {
         launch(["fresh": "YES"].merging(more) { $1 })
-        let f = app.textFields["code"]
-        XCTAssertTrue(f.waitForExistence(timeout: 45), file: file, line: line)
+        let f = codeField(file: file, line: line)
         f.tap(); f.typeText(code)
         // a machine that just started can swallow letters: look at the field before Open, type once more if some are missing
         let want = code.prefix(5) + " " + code.suffix(5), full = NSPredicate(format: "value == %@", String(want))
@@ -28,6 +27,13 @@ final class ScreensTests: XCTestCase {
             f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12) + code)
         }
         f.typeText("\n"); getIn()
+    }
+    // the way for a link that does not open the app: the field is one tap behind the first screen
+    private func codeField(file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let b = app.buttons["by-hand"], f = app.textFields["code"]
+        XCTAssertTrue(b.waitForExistence(timeout: 45), file: file, line: line); b.tap()
+        XCTAssertTrue(f.waitForExistence(timeout: 45), file: file, line: line)
+        return f
     }
     private func getIn() {
         // a stalled test machine took a minute here once: wait for whichever page comes, not for one of them
@@ -85,6 +91,13 @@ final class ScreensTests: XCTestCase {
     }
 
     // ---------- the door
+    // her way in: she taps his link and is in, no typing. The same link a second time says so and lets nobody in
+    func testLink() {
+        launch(["fresh": "YES"]); XCTAssertTrue(app.staticTexts["tap-link"].waitForExistence(timeout: 45)); XCTAssertFalse(app.textFields["code"].exists, "no field to type in"); shot("welcome")
+        launch(["fresh": "YES", "link": "fabinow://code/GOODDAY001"]); getIn(); reads("line", "Up since"); shot("link-in")
+        launch(["fresh": "YES", "link": "fabinow://code/USEDUP0001"]); reads("code-note", "used up"); shot("link-used")
+        XCTAssertFalse(app.buttons["tab-Now"].exists)
+    }
     func testWholeWay() {
         signIn("GOODDAY001")
         reads("line", "Up since"); reads("clock", "His time"); reads("ring-Sleep", "7:29", 45); shot("live-now")
@@ -99,32 +112,32 @@ final class ScreensTests: XCTestCase {
         XCTAssertTrue(app.switches["ping-rough"].waitForExistence(timeout: 45))
         app.buttons["seg-420"].tap(); app.buttons["seg-0"].tap(); Thread.sleep(forTimeInterval: 1.5); shot("live-settings")
         app.buttons["done"].tap()
-        // what she set is on the server: a new start of the app still shows it, without a new code
+        // what she set is on the server: a new start of the app still shows it, without a new link
         app.launchArguments = []; app.launch()
         reads("line", "Up since", 45)
         app.buttons["settings"].firstMatch.tap(); XCTAssertTrue(app.buttons["seg-420"].waitForExistence(timeout: 45)); Thread.sleep(forTimeInterval: 1.5)
         XCTAssertTrue(app.buttons["seg-420"].isSelected, "7 hours is kept"); XCTAssertTrue(app.buttons["seg-0"].isSelected, "when he gets up is kept")
         app.swipeUp(); app.swipeUp(); app.buttons["sign-out"].tap(); shot("sign-out")
         app.sheets.buttons["Sign out"].firstMatch.exists ? app.sheets.buttons["Sign out"].firstMatch.tap() : app.buttons.matching(identifier: "Sign out").firstMatch.tap()
-        XCTAssertTrue(app.textFields["code"].waitForExistence(timeout: 45), "signed out")
-        app.launch(); XCTAssertTrue(app.textFields["code"].waitForExistence(timeout: 45), "stays signed out")
+        XCTAssertTrue(app.staticTexts["tap-link"].waitForExistence(timeout: 45), "signed out")
+        app.launch(); XCTAssertTrue(app.staticTexts["tap-link"].waitForExistence(timeout: 45), "stays signed out")
     }
     func testWrongCode() {
-        launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 45)); shot("welcome")
+        launch(["fresh": "YES"]); let f = codeField(); shot("welcome-by-hand")
         f.tap(); f.typeText("abc\n"); reads("code-note", "10 letters")
-        f.tap(); f.typeText("defghj2\n"); reads("code-note", "does not work"); shot("welcome-wrong")
+        f.tap(); f.typeText("defghj2\n"); reads("code-note", "used up"); shot("welcome-wrong")
         XCTAssertFalse(app.buttons["tab-Now"].exists)
     }
     // the server takes her code and says nothing, twice: the wheel has to end in a clear line, and the next try gets in
     func testSignInHangs() {
-        launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 45)); f.tap(); f.typeText("HANGING001\n")
+        launch(["fresh": "YES", "link": "fabinow://code/HANGING001"])
         Thread.sleep(forTimeInterval: 3); shot("welcome-waiting")
         reads("code-note", "No answer right now", 120); shot("welcome-no-answer")
         XCTAssertTrue(app.buttons["open"].isEnabled, "she can try again"); app.buttons["open"].tap(); getIn()
         reads("line", "Up since")
     }
     func testAskPings() {
-        launch(["fresh": "YES"]); let f = app.textFields["code"]; XCTAssertTrue(f.waitForExistence(timeout: 45)); f.tap(); f.typeText("GOODDAY002\n")
+        launch(["fresh": "YES"]); let f = codeField(); f.tap(); f.typeText("GOODDAY002\n")
         let yes = app.buttons["allow"]
         guard yes.waitForExistence(timeout: 20) else { return }   // already answered on this simulator
         shot("ask-pings"); yes.tap()

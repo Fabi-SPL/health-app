@@ -59,6 +59,7 @@ final class AppModel {
         if let s = d.string(forKey: "sample") { startSample(s) }
         if let t = d.string(forKey: "tab") { tab = t == "sleep" ? .sleep : t == "day" ? .day : .now }
         if d.bool(forKey: "settings") { settingsOpen = true }
+        if let l = d.string(forKey: "link"), let u = URL(string: l) { Task { open(u) } }   // launch argument, tests only: his link was tapped
         #endif
     }
 
@@ -189,7 +190,7 @@ final class AppModel {
     @discardableResult private func failed(_ e: Error, count: Bool) -> Bool {
         if e is CancellationError || Task.isCancelled { return true }
         switch e as? DoorError {
-        case .signedOut: leave(note: "This phone was signed out. Ask him for a new code."); return true
+        case .signedOut: leave(note: "This phone was signed out. Ask him for a new link."); return true
         case .stopped: stage = .stopped; settingsOpen = false; nowLoop?.cancel(); dayLoop?.cancel(); now = nil; day = nil; WidgetCenter.shared.reloadAllTimelines(); return true
         case .slowDown: return false
         default:
@@ -249,7 +250,7 @@ final class AppModel {
                 WidgetCenter.shared.reloadAllTimelines()
             } catch {
                 switch error as? DoorError {
-                case .wrongCode, .bad: codeNote = "That code does not work. It may be used or too old."
+                case .wrongCode, .bad: code = ""; codeNote = "This link is used up or too old. Ask him for a new one."
                 case .slowDown: codeNote = "Too many tries. Wait a few minutes."
                 case .offline: codeNote = "No connection."
                 default: codeNote = "No answer right now. Try again in a minute."
