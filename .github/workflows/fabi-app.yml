@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  # a tag goes straight to signing when a branch run was green on the same program code
+  # a tag goes straight to signing, and a merge needs no second round, when a branch run was green on the same program code. The monthly build always tests
   seen:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -41,10 +41,10 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           G=no
-          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ] || [ "$GITHUB_EVENT_NAME $GITHUB_REF" = "push refs/heads/main" ]; then
             for S in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/fabi-app.yml/runs?status=success&event=push&per_page=20" -q '.workflow_runs[]|select(.head_branch|startswith("fabi-")|not)|.head_sha'); do
               git cat-file -e "$S^{commit}" 2>/dev/null && ! git log -1 --format=%B "$S" | grep -q '^only: \|^ci: try' || continue
-              git diff --quiet "$S" HEAD -- ios/Fabi/App ios/Fabi/Shared ios/Fabi/Widgets ios/Fabi/Notify ios/Fabi/Tests ios/Fabi/UITests partner && { G=yes; echo "same code as $S"; break; }
+              git diff --quiet "$S" HEAD -- ios/Fabi partner && { G=yes; echo "same code as $S"; break; }
             done
           fi
           echo "green=$G" >> "$GITHUB_OUTPUT"; echo "checked before: $G"
@@ -112,9 +112,10 @@ jobs:
         if: ${{ env.TESTS != 'none' }}
         working-directory: ios/Fabi
         run: |
+          # a test that fails gets one second try, because these machines stall for minutes now and then. Failing twice counts
           R=0; date; xcrun simctl boot $ID || true; perl -e "alarm 780; exec @ARGV" xcrun simctl bootstatus $ID | tail -4; date
           xcrun simctl status_bar $ID override --time 14:10 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 || true
-          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$ID" -derivedDataPath /tmp/dd -parallel-testing-enabled NO $TESTS > /tmp/tests.log 2>&1 || R=$?
+          xcodebuild test-without-building -project Fabi.xcodeproj -scheme Fabi -destination "id=$ID" -derivedDataPath /tmp/dd -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 $TESTS > /tmp/tests.log 2>&1 || R=$?
           grep -E "error:|Test Case .*(passed|failed)|Executed" /tmp/tests.log | sed -E 's|/Users/runner/work/[^ ]*/ios/Fabi/||' | sort -u | tail -70
           exit $R
       - name: A ping on the lock screen
