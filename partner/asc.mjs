@@ -20,7 +20,7 @@ const api = async (method, path, body) => {
 const [cmd, a, b, c] = process.argv.slice(2)
 try {
   // a tester is only ever printed as a state, never with a name or a mail address
-  if (cmd === 'raw') console.log(JSON.stringify(await api(a, b, c && JSON.parse(c)), (k, v) => v?.type === 'betaTesters' ? { type: v.type, id: v.id, attributes: { state: v.attributes?.state } } : v))
+  if (cmd === 'raw') console.log(JSON.stringify(await api(a, b, c && JSON.parse(c)), (k, v) => k === 'email' ? undefined : v?.type === 'betaTesters' ? { type: v.type, id: v.id, attributes: { state: v.attributes?.state } } : v))
   else if (cmd === 'profile') {
     const name = `${a} appstore ci`, bundle = (await api('GET', `/v1/bundleIds?filter[identifier]=${a}&limit=200`)).data.find(x => x.attributes.identifier === a); if (!bundle) throw new Error('bundle id not registered: ' + a)
     let keep = null

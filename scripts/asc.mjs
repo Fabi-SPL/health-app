@@ -245,7 +245,7 @@ const CMDS = {
 
   // a tester is only ever printed as a state, never with a name or a mail address
   async raw(method, path, body) {
-    const quiet = (k, v) => v?.type === 'betaTesters' ? { type: v.type, id: v.id, attributes: { state: v.attributes?.state } } : v
+    const quiet = (k, v) => k === 'email' ? undefined : v?.type === 'betaTesters' ? { type: v.type, id: v.id, attributes: { state: v.attributes?.state } } : v
     console.log(JSON.stringify(await api(method.toUpperCase(), path, body ? JSON.parse(body) : undefined), quiet, 2))
   },
 }
