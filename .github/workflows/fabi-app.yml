@@ -125,6 +125,7 @@ jobs:
         if: ${{ !cancelled() && matrix.part == 'tall' }}
         continue-on-error: true
         run: |
+          xcrun simctl terminate $ID com.fabi.fabi || true; for M in light dark; do xcrun simctl ui $ID appearance $M; sleep 4; xcrun simctl io $ID screenshot /tmp/shots/home-$M.png; done
           for K in r a b; do echo "{\"aps\":{\"alert\":{\"title\":\"Fabi\",\"body\":\"Open to see how he is\"},\"mutable-content\":1,\"sound\":\"default\"},\"k\":\"$K\"}" > /tmp/$K.apns; xcrun simctl push $ID com.fabi.fabi /tmp/$K.apns; sleep 3; xcrun simctl io $ID screenshot /tmp/shots/ping-$K.png; done
       # pictures and logs only: when GitHub does not take them the tests still count
       - uses: actions/upload-artifact@v4
