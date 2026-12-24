@@ -54,7 +54,6 @@ final class WordsTests: XCTestCase {
         XCTAssertEqual(t(h("waiting"), .awake, 60), "Waiting for his band")
         XCTAssertEqual(t(h("waiting"), .asleep, 60), "He gets it when he's up")
         XCTAssertEqual(t(h("waiting"), .gone, 60), "He gets it when he's back")
-        XCTAssertNil(t(h("waiting"), .paused, 60))
         XCTAssertEqual(t(h("delivered", 3), .awake, 6), "His wrist buzzed")
         XCTAssertEqual(t(h("delivered", 3), .awake, 30, pulse: false), "His pulse is coming back")
         XCTAssertEqual(t(h("delivered", 3), .awake, 30), "No tap back yet")
@@ -66,9 +65,9 @@ final class WordsTests: XCTestCase {
 
     func testSamples() throws {
         let s = try XCTUnwrap(Samples.all)
-        XCTAssertEqual(s.days.map(\.id), ["good", "short", "night", "off", "pause"])
+        XCTAssertEqual(s.days.map(\.id), ["good", "short", "night", "off"])
         XCTAssertEqual(s.pings.roughUnderMin, 390)
-        for d in s.days where d.id != "pause" {
+        for d in s.days {
             let n = try XCTUnwrap(d.day.night ?? d.day.live)
             XCTAssertEqual(try XCTUnwrap(n.deep) + n.light! + n.dreaming!, try XCTUnwrap(n.asleepMin), accuracy: 0.5, d.id)
             XCTAssertEqual(n.parts!.reduce(0) { $0 + $1.mins }, n.asleepMin! + n.awake!, accuracy: 0.5, d.id)

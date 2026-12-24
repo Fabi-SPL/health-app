@@ -56,7 +56,6 @@ enum Words {
     static func one(_ now: Now?, _ day: Day?) -> String {
         guard let now else { return "Getting his day." }
         switch now.state {
-        case .paused: return "He paused this for now."
         case .gone: return "Nothing live right now."
         case .asleep: return "Let him sleep."
         case .awake:
@@ -70,7 +69,6 @@ enum Words {
     static func line(_ now: Now?, _ day: Day?, at t: Date) -> String {
         guard let now else { return "One moment" }
         switch now.state {
-        case .paused: return "On a break"
         case .gone: return now.seenAt.map { "Last seen \(since($0, now: t)) his time" } ?? "No signal"
         case .asleep:
             guard let s = day?.asleepSince ?? day?.live?.from else { return "Asleep" }
@@ -97,7 +95,6 @@ enum Words {
         case "waiting":
             if state == .asleep { return ("He gets it when he's up", false) }
             if state == .gone { return ("He gets it when he's back", false) }
-            if state == .paused { return nil }
             return t.timeIntervalSince(h.sentAt) < 45 ? ("On its way", false) : ("Waiting for his band", false)
         default: return nil
         }
@@ -131,7 +128,6 @@ enum Words {
 
     static func widget(_ now: Now, _ day: Day?, at t: Date) -> (title: String, lines: [String]) {
         switch now.state {
-        case .paused: return ("On a break", ["He paused this", "for now"])
         case .gone: return ("No signal", [now.seenAt.map { "Last seen \(since($0, now: t))" } ?? "Nothing live", "his time"])
         case .asleep: return ("Asleep", [(day?.asleepSince ?? day?.live?.from).map { "Since \(clock($0))" } ?? "Let him sleep", "his time"])
         case .awake:

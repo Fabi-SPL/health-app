@@ -7,9 +7,9 @@ struct Quiet: View {
     var kept = false
     var body: some View {
         VStack(spacing: 0) {
-            Image(systemName: kept ? "lock.fill" : m.state == .paused ? "pause.fill" : m.wire == .loading || m.wire == .fine ? "hourglass" : "wifi.slash").font(.system(size: 32, weight: .semibold)).foregroundStyle(Color(0xCDBFC4)).opacity(0.7)
-            Text(kept ? "Private" : m.state == .paused ? "On a break" : m.wire == .offline ? "No connection" : m.wire == .down ? "No answer right now" : "One moment").type(24, .bold).padding(.top, 14)
-            Text(kept ? "He keeps this one to himself." : m.state == .paused ? "He paused this for now." : m.wire == .loading || m.wire == .fine ? "Getting his day." : "It comes back by itself.").type(17, .regular, Color(0xCDBFC4))
+            Image(systemName: kept ? "lock.fill" : m.wire == .loading || m.wire == .fine ? "hourglass" : "wifi.slash").font(.system(size: 32, weight: .semibold)).foregroundStyle(Color(0xCDBFC4)).opacity(0.7)
+            Text(kept ? "Private" : m.wire == .offline ? "No connection" : m.wire == .down ? "No answer right now" : "One moment").type(24, .bold).padding(.top, 14)
+            Text(kept ? "He keeps this one to himself." : m.wire == .loading || m.wire == .fine ? "Getting his day." : "It comes back by itself.").type(17, .regular, Color(0xCDBFC4))
         }
         .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.top, room.h * 0.24).accessibilityElement(children: .combine).accessibilityIdentifier("empty")
     }
@@ -24,7 +24,7 @@ struct SleepView: View {
         Page(room: room, tab: .sleep) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Sleep").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityIdentifier("title-sleep").accessibilityAddTraits(.isHeader)
-                if let day = m.day, day.state == "on", m.state != .paused, m.off("sleep") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on", m.state != .paused {
+                if let day = m.day, day.state == "on", m.off("sleep") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on" {
                     if day.asleep == true { night(day.live, live: true) } else { night(day.night, live: false) }
                     VStack(alignment: .leading, spacing: 36) {
                         overnight(day)

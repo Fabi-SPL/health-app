@@ -9,7 +9,7 @@ struct DayView: View {
         Page(room: room, tab: .day) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Day").type(34, .bold).tracking(-0.7).frame(height: 41).accessibilityIdentifier("title-day").accessibilityAddTraits(.isHeader)
-                if m.day?.state == "on", m.state != .paused, m.off("strain"), m.off("energy") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on", m.state != .paused {
+                if m.day?.state == "on", m.off("strain"), m.off("energy") { Quiet(room: room, kept: true) } else if let day = m.day, day.state == "on" {
                     let s = m.state == .gone ? nil : day.strain
                     if !m.off("strain") {
                     Gauge270(value: s?.score).frame(width: min(room.w * 0.66, 280)).frame(maxWidth: .infinity).padding(.top, 20)

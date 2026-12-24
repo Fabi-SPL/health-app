@@ -71,7 +71,7 @@ final class AppModel {
         return d.addingTimeInterval(offset)
     }
     // What the drawing may claim. Without a connection nothing on screen counts as live.
-    var state: HisState? { wire == .fine || now == nil || now?.state == .paused ? now?.state : .gone }
+    var state: HisState? { wire == .fine || now == nil ? now?.state : .gone }
 
     // He can switch single numbers off for her. The server leaves them out, the screens say why the place is empty.
     func off(_ k: String) -> Bool { (now?.hidden ?? day?.hidden ?? []).contains(k) }
@@ -91,7 +91,7 @@ final class AppModel {
 
     func heart(at d: Date) -> Heart? {
         guard isSample else { return now?.heart }
-        guard let t = sampleTaps.last, let s = now?.state, s != .paused else { return nil }
+        guard let t = sampleTaps.last, let s = now?.state else { return nil }
         let e = d.timeIntervalSince(t), sent = moment(t), answer = sampleTaps.count % 2 == 1 ? 2.9 : 7.6
         guard s == .awake, e >= 1.2 else { return Heart(kind: kind.rawValue, state: "waiting", sentAt: sent) }
         return Heart(kind: kind.rawValue, state: e >= answer ? "tapped_back" : "delivered", sentAt: sent, deliveredAt: sent + 1.2, tappedBackAt: e >= answer ? sent + answer : nil)
@@ -101,12 +101,11 @@ final class AppModel {
         if let n = note, d < n.until { return (n.text, false, false) }
         if sending { return ("On its way", false, false) }
         guard let s = now?.state else { return (wire == .loading ? "One moment" : "Tap his heart", false, true) }
-        if s == .paused { return ("No hearts on his break", false, true) }
         if let h = Words.heart(heart(at: d), state: s, pulseShown: pulse(at: d) != nil || off("pulse"), at: moment(d)) { return (h.text, h.back, false) }
         return ("Tap his heart", false, true)
     }
     // a small heart stays on the big one until his band is back or he is up
-    func waits(at d: Date) -> Bool { state != .awake && state != .paused && heart(at: d)?.state == "waiting" }
+    func waits(at d: Date) -> Bool { state != .awake && heart(at: d)?.state == "waiting" }
 
     func line(at d: Date) -> String {
         if wire == .offline { return "No connection" }
@@ -117,7 +116,6 @@ final class AppModel {
     // ---------- the tap
     func tap() {
         guard !sending, now != nil else { return }
-        if now?.state == .paused { say("Not while he's on a break"); return }
         note = nil
         Feel.play(kind)
         if state == .awake { out = (Date(), kind) }
@@ -135,7 +133,6 @@ final class AppModel {
                 let n = try await Door.touch(key, kind)
                 absorb(n)
                 if n.answer == "too_soon" { say("Give it a moment") }
-                if n.answer == "paused" { say("Not while he's on a break") }
                 fastUntil = Date() + 60
                 startNow()
             } catch {

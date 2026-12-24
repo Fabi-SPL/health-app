@@ -31,7 +31,7 @@ struct Part: Decodable, Equatable {
 }
 
 enum HisState: String, Decodable {
-    case awake, asleep, gone = "no_signal", paused
+    case awake, asleep, gone = "no_signal"
     init(from decoder: Decoder) throws {
         self = HisState(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .gone
     }
@@ -52,7 +52,7 @@ struct Now: Decodable, Equatable {
     var beats: [Dot]?
     var seenAt: Date?
     var heart: Heart?
-    var answer: String?        // only after a tap: waiting, too_soon, paused
+    var answer: String?        // only after a tap: waiting, too_soon
     var hidden: [String]?      // what he keeps to himself
 }
 
@@ -80,7 +80,7 @@ struct Strain: Decodable, Equatable { var score: Double; var physical: Double?; 
 struct WeekDay: Decodable, Equatable { var day: String; var asleepMin: Double?; var from: Date?; var to: Date?; var strain: Double? }
 
 struct Day: Decodable, Equatable {
-    var state: String          // on, paused
+    var state: String          // on
     var hisTz: String?
     var madeAt: Date?
     var asleep: Bool?

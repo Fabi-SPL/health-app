@@ -5,13 +5,13 @@ import { readFileSync } from 'node:fs'
 import { createDoor } from './door.mjs'
 
 const S = JSON.parse(readFileSync(new URL('../ios/Fabi/Shared/samples.json', import.meta.url))), day = id => S.days.find(d => d.id === id), copy = x => JSON.parse(JSON.stringify(x))
-const CODES = { GOODDAY001: 'good', GOODDAY002: 'good', STOPPED001: 'stop', SIGNOUT001: 'out', PAUSED0001: 'pause', DOWN000001: 'down', NONIGHT001: 'nonight', NIGHT00001: 'night', GONE000001: 'gone', COMING0001: 'coming', HIDDEN0001: 'hidden', HIDDEN0002: 'hidesome', HIDDEN0003: 'hidetimes', LOSTANS001: 'lost', HANGING001: 'hang' }
+const CODES = { GOODDAY001: 'good', GOODDAY002: 'good', STOPPED001: 'stop', SIGNOUT001: 'out', DOWN000001: 'down', NONIGHT001: 'nonight', NIGHT00001: 'night', GONE000001: 'gone', COMING0001: 'coming', HIDDEN0001: 'hidden', HIDDEN0002: 'hidesome', HIDDEN0003: 'hidetimes', LOSTANS001: 'lost', HANGING001: 'hang' }
 const HIDE = { hidden: ['pulse', 'sleep', 'score', 'stages', 'times', 'recovery', 'hrv', 'rest', 'breath', 'energy', 'strain'], hidesome: ['recovery', 'stages', 'strain'], hidetimes: ['times'] }
 const phones = new Map(), lost = new Set(), hung = new Map(), port = +(process.argv[2] || 7430), iso = s => new Date(s * 1000).toISOString().replace('Z', '+00:00')
 
 const heart = (p, t) => { if (!p.tap) return null; const e = t - p.tap.at, held = !['good', 'hidden', 'hidesome'].includes(p.kind); return { kind: p.tap.kind, sent_at: iso(p.tap.at), state: held ? 'waiting' : e > 40 ? 'tapped_back' : e > 1.5 ? 'delivered' : 'waiting', delivered_at: held || e <= 1.5 ? null : iso(p.tap.at + 1.5), tapped_back_at: held || e <= 40 ? null : iso(p.tap.at + 40) } }
 const now = p => {
-  const id = { night: 'night', hidetimes: 'night', gone: 'off', pause: 'pause' }[p.kind] || 'good', n = copy(day(id).now), e = (Date.now() - p.t0) / 1000, t = +(n.at + e).toFixed(1), out = { ...n, at: t, heart: heart(p, t) }
+  const id = { night: 'night', hidetimes: 'night', gone: 'off' }[p.kind] || 'good', n = copy(day(id).now), e = (Date.now() - p.t0) / 1000, t = +(n.at + e).toFixed(1), out = { ...n, at: t, heart: heart(p, t) }
   if (n.pulse && p.kind !== 'coming') { out.beats = Array.from({ length: 9 }, (_, i) => [+(t - 8.6 + i).toFixed(1), Math.round(n.pulse + 2 * Math.sin((t - 8.6 + i) / 4))]); out.pulse = out.beats.at(-1)[1] }
   out.hidden = HIDE[p.kind] ?? []
   if (p.kind === 'hidden') { out.pulse = null; out.beats = null }
@@ -19,7 +19,6 @@ const now = p => {
   return out
 }
 const dayOf = p => {
-  if (p.kind === 'pause') return day('pause').day
   if (p.kind === 'hidden') { const { state, his_tz, made_at, asleep, week } = copy(day('good').day); return { state, his_tz, made_at, asleep, week: week.map(w => ({ day: w.day })), hidden: HIDE.hidden } }
   if (p.kind === 'hidesome') { const d = copy(day('good').day); delete d.recovery.score; for (const k of ['deep', 'light', 'dreaming', 'awake', 'parts']) delete d.night[k]; delete d.strain; for (const w of d.week) delete w.strain; return { ...d, hidden: HIDE.hidesome } }
   if (p.kind === 'hidetimes') { const { asleep_since, tonight, pulse_day, energy_day, ...d } = copy(day('night').day); return { ...d, live: { settled: d.live.settled }, night: null, week: d.week.map(({ from, to, ...w }) => w), hidden: HIDE.hidetimes } }
@@ -35,7 +34,7 @@ const answer = ({ p_key, p_what, p_args = {} }) => {
   if (p.kind === 'down' && e > 25) return null
   if (p_what === 'now') return now(p)
   if (p_what === 'day') return dayOf(p)
-  if (p_what === 'touch') { const n = now(p); if (p.kind === 'pause') return { ...n, answer: 'paused' }; if (p.tap && n.at - p.tap.at < 180) return { ...n, answer: 'too_soon' }; p.tap = { kind: p_args.kind, at: n.at }; return { ...now(p), answer: 'waiting' } }
+  if (p_what === 'touch') { const n = now(p); if (p.tap && n.at - p.tap.at < 180) return { ...n, answer: 'too_soon' }; p.tap = { kind: p_args.kind, at: n.at }; return { ...now(p), answer: 'waiting' } }
   if (p_what === 'settings') { for (const k of ['asleep', 'rough', 'back', 'rough_under_min', 'tz']) if (p_args[k] !== undefined) p.pings[k] = p_args[k]; if ('rough_at' in p_args) p.pings.rough_at = p_args.rough_at; return p.pings }
   if (p_what === 'sign_out') phones.delete(p_key)
   return { ok: true }
