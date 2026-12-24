@@ -13,6 +13,8 @@
 //   node scripts/asc.mjs cap-enable com.fabi.lucidhealth APP_GROUPS
 //   node scripts/asc.mjs app-create com.fabi.lucidride "Ride" lucidride
 //   node scripts/asc.mjs builds com.fabi.lucidhealth
+//   node scripts/asc.mjs crashes com.fabi.lucidhealth [submissionId]
+//   node scripts/asc.mjs diagnostics com.fabi.lucidhealth [buildVersion]
 //   node scripts/asc.mjs beta-groups <appId>
 //   node scripts/asc.mjs raw GET /v1/apps?limit=5
 //   node scripts/asc.mjs raw POST /v1/bundleIds '{"data":{...}}'
@@ -175,6 +177,56 @@ const CMDS = {
     for (const b of builds.slice(0, 15)) {
       row(' build', b.attributes.version, '|', b.attributes.processingState, '|', b.attributes.uploadedDate,
         '| expired:', String(b.attributes.expired))
+    }
+  },
+
+  async crashes(identifier, submissionId) {
+    if (submissionId) {
+      const cl = await api('GET', `/v1/betaFeedbackCrashSubmissions/${encodeURIComponent(submissionId)}/crashLog`)
+      console.log(cl?.data?.attributes?.logText || '(empty crashLog)')
+      return
+    }
+    const app = await appOf(identifier)
+    const subs = await all(`/v1/apps/${app.id}/betaFeedbackCrashSubmissions?limit=20&sort=-createdDate`)
+    row(identifier, '->', app.id, `(${subs.length} crash submissions)`)
+    for (const s of subs) {
+      const a = s.attributes || {}
+      let summary = 'no crashLog'
+      try {
+        const cl = await api('GET', `/v1/betaFeedbackCrashSubmissions/${s.id}/crashLog`)
+        const txt = cl?.data?.attributes?.logText || ''
+        const ver = (txt.match(/^Version:\s+(.+)$/m) || [])[1] || '?'
+        const exc = (txt.match(/^Exception Type:\s+(.+)$/m) || [])[1] || '?'
+        const thr = (txt.match(/^Triggered by Thread:\s+(\d+)/m) || [])[1]
+        let topFrame = ''
+        if (thr !== undefined) {
+          const sec = txt.split(`Thread ${thr} Crashed:`)[1] || ''
+          const lucidLine = sec.split('\n').slice(1, 20).find(l => l.includes('LucidHealth') || l.includes('Fabi'))
+            || sec.split('\n')[1] || ''
+          topFrame = lucidLine.trim().replace(/\s+/g, ' ')
+        }
+        summary = `${ver} | ${exc}${topFrame ? ' | ' + topFrame : ''}`
+      } catch { /* older builds expired */ }
+      row(' ', s.id, '|', a.createdDate || '?', '|', a.deviceModel || '?', a.osVersion || '', '|', summary,
+        a.comment ? `| "${a.comment}"` : '')
+    }
+  },
+
+  async diagnostics(identifier, buildVersion) {
+    const app = await appOf(identifier)
+    const builds = await all(`/v1/builds?filter[app]=${app.id}&limit=10&sort=-uploadedDate`)
+    const targets = buildVersion ? builds.filter(b => b.attributes.version === String(buildVersion)) : builds.slice(0, 5)
+    for (const b of targets) {
+      try {
+        const sigs = await all(`/v1/builds/${b.id}/diagnosticSignatures?limit=50`)
+        row('build', b.attributes.version, `(${b.id})`, `-> ${sigs.length} diagnostic signature(s)`)
+        for (const sig of sigs) {
+          const sa = sig.attributes || {}
+          row('  sig', sig.id, '|', sa.diagnosticType || '?', '| weight:', String(sa.weight ?? '?'), '|', sa.signature || '')
+        }
+      } catch (e) {
+        row('build', b.attributes.version, `(${b.id})`, '-> 0 aggregated diagnosticSignatures (use `crashes` for immediate TestFlight crash logs)')
+      }
     }
   },
 

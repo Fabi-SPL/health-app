@@ -27,7 +27,7 @@ on:
 
 jobs:
   testflight:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || vars.FABI_RUNNER || 'macos-15' }}
 
     steps:
       - name: Checkout
@@ -101,6 +101,10 @@ jobs:
           XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
           sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
           xcodebuild -version
+
+      - name: Swift regression, haptic gate & outbox deadlock suite
+        if: steps.guard.outputs.ready == 'true'
+        run: bash scripts/steady-judge-check.sh
 
       # xcodebuild wants an absolute path; altool looks in a fixed set of
       # directories. Write it to both so neither has to be told twice.

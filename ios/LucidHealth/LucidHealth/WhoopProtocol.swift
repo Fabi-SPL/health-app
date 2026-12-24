@@ -261,14 +261,74 @@ enum DoubleTapSendDisposition: Equatable {
     case dropPermanentFailure
 }
 
+enum DoubleTapDiskLoadResult: Equatable {
+    case empty
+    case loaded(DoubleTapOutbox, pruned: Int)
+    case quarantinedCorrupt
+    case deferredLocked
+}
+
 struct DoubleTapOutbox: Codable, Equatable {
     static let maxAgeSec: TimeInterval = 3600
     static let maxFutureSkewSec: TimeInterval = 120
     static let maxPending: Int = 64
     static let maxDeliveredHistory: Int = 64
+    static let maxFileBytes: Int = 256 * 1024
+    static let maxRawBytes: Int = 128
 
     private(set) var pending: [PendingDoubleTap] = []
     private(set) var deliveredStrapUnix: [UInt32] = []
+
+    static func retryDelaySeconds(attempt: Int) -> Double {
+        min(120.0, 5.0 * pow(2.0, Double(min(max(attempt - 1, 0), 5))))
+    }
+
+    static func loadFromDisk(
+        url: URL,
+        corruptURL: URL,
+        activeUserId: String?,
+        now: Date = Date()
+    ) -> DoubleTapDiskLoadResult {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return .empty }
+
+        if let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue,
+           size > maxFileBytes {
+            quarantineFile(at: url, to: corruptURL)
+            return .quarantinedCorrupt
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let err as NSError {
+            if err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoPermissionError {
+                return .deferredLocked
+            }
+            quarantineFile(at: url, to: corruptURL)
+            return .quarantinedCorrupt
+        }
+
+        if data.isEmpty {
+            try? fm.removeItem(at: url)
+            return .empty
+        }
+
+        guard var decoded = try? JSONDecoder().decode(DoubleTapOutbox.self, from: data) else {
+            quarantineFile(at: url, to: corruptURL)
+            return .quarantinedCorrupt
+        }
+        let pruned = decoded.sanitizeAndPrune(now: now, activeUserId: activeUserId)
+        return .loaded(decoded, pruned: pruned)
+    }
+
+    private static func quarantineFile(at url: URL, to corruptURL: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: corruptURL)
+        if (try? fm.moveItem(at: url, to: corruptURL)) == nil {
+            try? fm.removeItem(at: url)
+        }
+    }
 
     static func isExpired(_ item: PendingDoubleTap, now: Date) -> Bool {
         let nowUnix = now.timeIntervalSince1970
@@ -301,6 +361,36 @@ struct DoubleTapOutbox: Codable, Equatable {
     }
 
     @discardableResult
+    mutating func sanitizeAndPrune(now: Date = Date(), activeUserId: String? = nil) -> Int {
+        var mutations = pruneExpired(now: now, activeUserId: activeUserId)
+        let maxHexChars = Self.maxRawBytes * 2
+        for idx in pending.indices where pending[idx].rawHex.count > maxHexChars {
+            let p = pending[idx]
+            pending[idx] = PendingDoubleTap(
+                userId: p.userId,
+                strapUnix: p.strapUnix,
+                hr: p.hr,
+                isWorn: p.isWorn,
+                rawHex: String(p.rawHex.prefix(maxHexChars)),
+                capturedAtUnix: p.capturedAtUnix,
+                attempts: p.attempts
+            )
+            mutations += 1
+        }
+        if pending.count > Self.maxPending {
+            let drop = pending.count - Self.maxPending
+            pending.removeFirst(drop)
+            mutations += drop
+        }
+        if deliveredStrapUnix.count > Self.maxDeliveredHistory {
+            let drop = deliveredStrapUnix.count - Self.maxDeliveredHistory
+            deliveredStrapUnix.removeFirst(drop)
+            mutations += drop
+        }
+        return mutations
+    }
+
+    @discardableResult
     mutating func enqueue(
         userId: String = "",
         strapUnix: UInt32,
@@ -310,7 +400,8 @@ struct DoubleTapOutbox: Codable, Equatable {
         now: Date = Date()
     ) -> Bool {
         pruneExpired(now: now, activeUserId: userId.isEmpty ? nil : userId)
-        let hex = (rawBytes ?? Data()).map { String(format: "%02x", $0) }.joined()
+        let cappedBytes = (rawBytes ?? Data()).prefix(Self.maxRawBytes)
+        let hex = cappedBytes.map { String(format: "%02x", $0) }.joined()
         let candidate = PendingDoubleTap(
             userId: userId,
             strapUnix: strapUnix,
@@ -366,6 +457,20 @@ struct DoubleTapOutbox: Codable, Equatable {
     mutating func clearAll() {
         pending.removeAll()
         deliveredStrapUnix.removeAll()
+    }
+
+    mutating func mergeFromDisk(_ disk: DoubleTapOutbox, now: Date = Date(), activeUserId: String? = nil) {
+        for u in disk.deliveredStrapUnix where !deliveredStrapUnix.contains(u) {
+            deliveredStrapUnix.append(u)
+        }
+        pending.removeAll { deliveredStrapUnix.contains($0.strapUnix) }
+        for item in disk.pending {
+            guard !Self.isExpired(item, now: now),
+                  !deliveredStrapUnix.contains(item.strapUnix),
+                  !pending.contains(where: { $0.strapUnix == item.strapUnix }) else { continue }
+            pending.append(item)
+        }
+        _ = sanitizeAndPrune(now: now, activeUserId: activeUserId)
     }
 }
 
