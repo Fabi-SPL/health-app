@@ -152,6 +152,8 @@ jobs:
           X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
           echo "DEVELOPER_DIR=$X/Contents/Developer" >> "$GITHUB_ENV"
       - name: Keys
+        # nine seconds normally, a stuck machine once sat here for 20 minutes
+        timeout-minutes: 5
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           DIST_P12_BASE64: ${{ secrets.DIST_P12_BASE64 }}
