@@ -130,7 +130,8 @@ jobs:
         with: { name: "shots-${{ matrix.part }}", path: "/tmp/shots", retention-days: 3 }
       - uses: actions/upload-artifact@v4
         continue-on-error: true
-        if: failure()
+        # also when green: a test that passed only on its second try has its reason in here
+        if: ${{ !cancelled() }}
         with: { name: "logs-${{ matrix.part }}", path: "/tmp/*.log", retention-days: 3 }
 
   ship:
