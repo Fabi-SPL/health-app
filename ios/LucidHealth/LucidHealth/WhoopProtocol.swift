@@ -370,8 +370,12 @@ enum TapTick {
     static let presets: ClosedRange<UInt8> = 0...6
     static let loops: UInt8 = 1
     static let minGapSec: TimeInterval = 3
-    /// The motor can shake the strap into a false second tap, and one of her hearts must not run into it.
-    static let quietSec: TimeInterval = 1.6
+    /// A buzz right after a tap can read as one more tap (41 of 1,024 buzzes, within 0.7 s). Her hearts wait this long too.
+    static let afterEndSec: TimeInterval = 1.5
+    /// Counted from the send, in case the strap's end event never comes.
+    static let quietSec: TimeInterval = 2.6
+    /// The strap took more loops than asked for. The longest a tap is ever ignored.
+    static let quietIfLongSec: TimeInterval = 5
     static let tooLongSec: Double = 2.5
     /// The strap hands old taps over again after a dropout. Those never buzz.
     static let maxTapAgeSec: TimeInterval = 8
@@ -414,10 +418,35 @@ struct LoopBuzzWatch {
 
     static func parse(_ data: Data) -> (at: Double, tail: [UInt8])? {
         let b = [UInt8](data)
-        guard b.count >= 11 else { return nil }
+        guard b.count >= 11, let at = strapTime(data) else { return nil }
+        return (at, Array(b[9...]))
+    }
+
+    /// When it happened, on the strap's own clock. Every strap event starts with it.
+    static func strapTime(_ data: Data) -> Double? {
+        let b = [UInt8](data)
+        guard b.count >= 7 else { return nil }
         let unix = UInt32(b[1]) | UInt32(b[2]) << 8 | UInt32(b[3]) << 16 | UInt32(b[4]) << 24
         let part = UInt16(b[5]) | UInt16(b[6]) << 8
-        return (Double(unix) + Double(part) / 32768, Array(b[9...]))
+        return Double(unix) + Double(part) / 32768
+    }
+
+    /// The strap repeats old events after a dropout, so a row carries the time of the buzz. nil when the strap clock is off.
+    static func rowTime(_ data: Data, now: Date) -> Date? {
+        guard let at = strapTime(data) else { return nil }
+        let age = now.timeIntervalSince1970 - at
+        return age > -60 && age < 7 * 86400 ? Date(timeIntervalSince1970: at) : nil
+    }
+
+    /// What the haptic_fired row says about one of our short buzzes. nil for an alarm buzz and for a repeated old event.
+    func rowData(_ data: Data, tapAt: Double?) -> [String: Any]? {
+        guard let sent, let e = Self.parse(data), e.tail.count >= 2, e.tail[0] == sent.patternId,
+              abs(e.at - sent.at.timeIntervalSince1970) <= Self.maxClockGapSec else { return nil }
+        let tick = sent.reason == .tapConfirm
+        var d: [String: Any] = ["reason": tick ? "tap_tick" : sent.reason.rawValue, "preset": Int(sent.patternId),
+                                "loops_asked": Int(sent.loops), "loops": Int(e.tail[1])]
+        if tick, let tapAt, e.at >= tapAt { d["ms_after_tap"] = Int(((e.at - tapAt) * 1000).rounded()) }
+        return d
     }
 
     @discardableResult
@@ -462,25 +491,32 @@ enum DoubleTapRouter {
         isDownloadingHistory: Bool,
         isAlarmRinging: Bool,
         lastAlarmSilenceAt: Date? = nil,
-        partnerMotorQuietUntil: Date? = nil,
         tickQuietUntil: Date? = nil,
+        lastTapUnix: UInt32? = nil,
         rawData: Data,
         now: Date = Date()
     ) -> DoubleTapAction {
-        if isDownloadingHistory { return .dropHistoryReplay }
+        // A download repeats taps from hours ago. One from this moment is real: it stops an alarm and it reaches her.
+        if isDownloadingHistory && !isFresh(rawData, now: now) { return .dropHistoryReplay }
         if isAlarmRinging { return .silenceRingingAlarm }
+        let strapUnix = WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now)
+        if strapUnix == lastTapUnix { return .dropIgnoredTap(reason: "same_tap") }
         if let silencedAt = lastAlarmSilenceAt,
            now.timeIntervalSince(silencedAt) >= 0,
            now.timeIntervalSince(silencedAt) < postAlarmBounceSec {
             return .dropIgnoredTap(reason: "post_alarm_bounce")
         }
-        if let quietUntil = partnerMotorQuietUntil, now < quietUntil {
-            return .dropIgnoredTap(reason: "partner_motor_active")
-        }
+        // Only the tick holds taps back. A tap while her heart still buzzes is his answer, and the strap ends the buzz itself.
         if let quietUntil = tickQuietUntil, now < quietUntil {
             return .dropIgnoredTap(reason: "tick_motor_active")
         }
-        return .emitRawOnly(strapUnix: WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now))
+        return .emitRawOnly(strapUnix: strapUnix)
+    }
+
+    /// Strict: without a readable strap time a tap is never called fresh.
+    static func isFresh(_ rawData: Data, now: Date) -> Bool {
+        guard let at = LoopBuzzWatch.strapTime(rawData) else { return false }
+        return abs(now.timeIntervalSince1970 - at) <= TapTick.maxTapAgeSec
     }
 }
 

@@ -2680,7 +2680,8 @@ class SupabaseClient {
     /// "body_location", "console_log".
     func pushWhoopEvent(type eventType: String,
                         data eventData: [String: Any]? = nil,
-                        rawBytes: Data? = nil) {
+                        rawBytes: Data? = nil,
+                        at: Date? = nil) {
         if eventType == "double_tap" {
             enqueueAndFlushDoubleTap(data: eventData, rawBytes: rawBytes)
             return
@@ -2700,7 +2701,7 @@ class SupabaseClient {
                 var body: [String: Any] = [
                     "user_id": userId,
                     "event_type": eventType,
-                    "recorded_at": ISO8601DateFormatter().string(from: Date()),
+                    "recorded_at": ISO8601DateFormatter().string(from: at ?? Date()),
                     "source": "whoop_ble"
                 ]
                 if let ed = eventData { body["event_data"] = ed }

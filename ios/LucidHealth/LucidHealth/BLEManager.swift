@@ -73,6 +73,8 @@ class BLEManager: NSObject, ObservableObject {
     private var loopBuzzWatch = LoopBuzzWatch()                // under partnerTouchLock
     private var tickQuietUntil: Date = .distantPast            // bleQueue
     private var lastTapTickAt: Date?                           // bleQueue
+    private var lastTapUnix: UInt32?                           // bleQueue
+    private var tickTapAt: Double?                             // bleQueue, strap time of the tap the last tick belongs to
     private var appIsActive = false                            // bleQueue
     private lazy var wristSleep: WristSleepRead = {            // bleQueue
         guard let d = UserDefaults.standard.data(forKey: Self.wristSleepKey),
@@ -4258,11 +4260,10 @@ extension BLEManager: CBPeripheralDelegate {
             supabase.pushWhoopEvent(type: "raw_data_off", rawBytes: packet.data)
         case WhoopEvent.hapticsFired.rawValue:
             eventName = "HAPTICS_FIRED"
-            supabase.pushWhoopEvent(type: "haptic_fired", rawBytes: packet.data)
             noteBuzzStarted(packet.data)
         case WhoopEvent.hapticsTerminated.rawValue:
             eventName = "HAPTICS_TERMINATED"
-            supabase.pushWhoopEvent(type: "haptics_terminated", rawBytes: packet.data)
+            supabase.pushWhoopEvent(type: "haptics_terminated", rawBytes: packet.data, at: LoopBuzzWatch.rowTime(packet.data, now: Date()))
             noteBuzzEnded(packet.data)
         case WhoopEvent.extendedBattery.rawValue:
             eventName = "EXTENDED_BATTERY"
@@ -4361,13 +4362,12 @@ extension BLEManager: CBPeripheralDelegate {
 
     private func handleDoubleTap(_ packet: WhoopPacket) {
         let now = Date()
-        let quietUntilSnap = partnerMotorQuietUntilSnapshot()
         switch DoubleTapRouter.route(
             isDownloadingHistory: isDownloadingHistory,
             isAlarmRinging: isAlarmRinging,
             lastAlarmSilenceAt: doubleTapDebounce == .distantPast ? nil : doubleTapDebounce,
-            partnerMotorQuietUntil: quietUntilSnap,
             tickQuietUntil: tickQuietUntil,
+            lastTapUnix: lastTapUnix,
             rawData: packet.data,
             now: now
         ) {
@@ -4379,21 +4379,28 @@ extension BLEManager: CBPeripheralDelegate {
         case .silenceRingingAlarm:
             stopAlarm(reason: "double_tap")
             doubleTapDebounce = now
+            lastTapUnix = WhoopProtocol.parseDoubleTapTimestamp(packet.data, fallback: now)
             return
         case .dropIgnoredTap(let ignoreReason):
             log("Double tap ignored — \(ignoreReason)")
-            evt("tap_tick", "held=\(ignoreReason) saved=false")
+            evt("tap_tick", ignoreReason == "same_tap" ? "held=same_tap" : "held=\(ignoreReason) saved=false")
             return
         case .emitRawOnly(let strapUnix):
             let tapDate = Date(timeIntervalSince1970: TimeInterval(strapUnix))
             log("RAW DOUBLE_TAP received (strap_unix=\(strapUnix))")
+            lastTapUnix = strapUnix
+            // His answer came while her heart still buzzed: the second half is dropped, or it would read as a new heart.
+            if let until = partnerMotorQuietUntilSnapshot(), now < until {
+                cancelPartnerTouchSequence(stopMotor: false)
+                evt("partner_touch_answered", "during=true")
+            }
             // Writes the tap to disk before it returns, so the buzz never confirms a tap that a crash could still lose.
             supabase.pushWhoopEvent(
                 type: "double_tap",
                 data: ["strap_unix": Int(strapUnix), "hr": heartRate, "is_worn": isWorn],
                 rawBytes: packet.data
             )
-            confirmTap(strapUnix: strapUnix, now: now)
+            confirmTap(strapUnix: strapUnix, strapAt: LoopBuzzWatch.strapTime(packet.data), now: now)
             let rawCopy = packet.data
             let hrSnap = heartRate
             let wornSnap = isWorn
@@ -4416,7 +4423,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     /// One short buzz: the tap was registered and saved. It says nothing about who saw it.
-    private func confirmTap(strapUnix: UInt32, now: Date) {
+    private func confirmTap(strapUnix: UInt32, strapAt: Double?, now: Date) {
         let preset = Self.activeTapTickPreset
         let sleep = wristSleep.state(at: now)
         let age = now.timeIntervalSince1970 - Double(strapUnix)
@@ -4433,6 +4440,7 @@ extension BLEManager: CBPeripheralDelegate {
         }
         guard let preset else { return }
         tickQuietUntil = now.addingTimeInterval(TapTick.quietSec)
+        tickTapAt = strapAt
         guard sendLoopBuzz(patternId: preset, loops: TapTick.loops, reason: .tapConfirm) else {
             tickQuietUntil = .distantPast
             evt("tap_tick", "held=not_written sleep=\(sleep.rawValue) saved=true")
@@ -4476,9 +4484,12 @@ extension BLEManager: CBPeripheralDelegate {
 
     private func noteBuzzStarted(_ data: Data) {
         partnerTouchLock.lock()
+        let row = loopBuzzWatch.rowData(data, tapAt: tickTapAt)
         let more = loopBuzzWatch.fired(data)
         partnerTouchLock.unlock()
+        supabase.pushWhoopEvent(type: "haptic_fired", data: row, rawBytes: data, at: LoopBuzzWatch.rowTime(data, now: Date()))
         guard let more else { return }
+        if more.reason != .partnerTouch { tickQuietUntil = max(tickQuietUntil, Date().addingTimeInterval(TapTick.quietIfLongSec)) }
         evt("loop_buzz_wrong", "reason=\(more.reason.rawValue) strap_loops=\(more.loops)")
     }
 
@@ -4487,6 +4498,7 @@ extension BLEManager: CBPeripheralDelegate {
         let length = loopBuzzWatch.ended(data)
         partnerTouchLock.unlock()
         guard let length else { return }
+        if length.reason != .partnerTouch { tickQuietUntil = Date().addingTimeInterval(TapTick.afterEndSec) }
         let sec = String(format: "%.2f", length.seconds)
         evt("loop_buzz_end", "reason=\(length.reason.rawValue) preset=\(length.patternId) loops=\(length.loops) seconds=\(sec) stopped=\(length.stopped)")
         let tooLong = length.seconds > TapTick.tooLongSec

@@ -74,6 +74,8 @@ echo "ok   static guard: pulse first, covered minutes before the pause, buzz end
 TAP=$(code "$BLE" | awk '/private func handleDoubleTap\(/{p=1} /private func confirmTap\(/{p=0} p')
 [ "$(echo "$TAP" | grep -n 'type: "double_tap"' | head -1 | cut -d: -f1)" -lt "$(echo "$TAP" | grep -n 'confirmTap(' | head -1 | cut -d: -f1)" ] || fail "the tap buzzes before it is saved"
 [ "$(echo "$TAP" | grep -c 'confirmTap(')" = "1" ] || fail "the tap buzz runs outside the plain tap"
+[ "$(echo "$TAP" | grep -n 'cancelPartnerTouchSequence(stopMotor: false)' | head -1 | cut -d: -f1)" -lt "$(echo "$TAP" | grep -n 'confirmTap(' | head -1 | cut -d: -f1)" ] || fail "an answer during her heart no longer drops its second half"
+[ "$(code "$BLE" | grep -c 'tickQuietUntil = Date().addingTimeInterval(TapTick.afterEndSec)')" = "1" ] || fail "the wait after a tick no longer counts from its end"
 code "$SB" | awk '/func enqueueAndFlushDoubleTap\(/{p=1} /Task \{ await flushPendingDoubleTaps/{p=0} p' | grep -q 'doubleTapIO\.sync' || fail "the tap is no longer written to disk before the call returns"
 RAMP=$(code "$BLE" | awk '/func fireWakeHapticRamp\(/{p=1} /func cancelWakeHapticRamp\(/{p=0} p')
 echo "$RAMP" | grep -q 'cancelPartnerTouchSequence(stopMotor: false)' || fail "an alarm no longer clears short buzzes and their stop"
@@ -469,12 +471,33 @@ check("tick: never asleep, not even with the app open; not known is quiet unless
 check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link all hold it, with their name",
       [PartnerTouchBlockReason.alarmRinging, .napActive, .workoutActive, .historySyncing, .strapOffWrist, .missingOrStalePulse, .notStreaming].allSatisfy { tick(gate: $0, open: true) == $0.rawValue })
 check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200, open: true) == "late_tap" && tick(age: -60) == "late_tap")
+check("tick: 11 s behind is old, a strap clock 3 s off either way still buzzes", tick(age: 11) == "late_tap" && tick(age: 3) == nil && tick(age: -3) == nil)
 check("tick: at most once in 3 s, off means off", tick(since: 0.5) == "too_soon" && tick(since: 2.9) == "too_soon" && tick(preset: nil) == "off" && tick(preset: 7) == "off")
 let tapDuringTick = hexData("001c4b2a6b70100000")
 check("a shake from the tick itself is no second tap, and an alarm tap goes through even then",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(1), rawData: tapDuringTick, now: t0) == .dropIgnoredTap(reason: "tick_motor_active") &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, partnerMotorQuietUntil: t0.addingTimeInterval(1), tickQuietUntil: t0.addingTimeInterval(1), rawData: tapDuringTick, now: t0) == .silenceRingingAlarm &&
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, tickQuietUntil: t0.addingTimeInterval(1), lastTapUnix: 0x6b2a4b1c, rawData: tapDuringTick, now: t0) == .silenceRingingAlarm &&
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(-0.1), rawData: tapDuringTick, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+
+let tapNow = Date(timeIntervalSince1970: Double(0x6b2a4b1c) + 0.5)
+func route(download: Bool = false, ringing: Bool = false, quietUntil: Date? = nil, last: UInt32? = nil, raw: Data = tapDuringTick, now: Date = tapNow) -> DoubleTapAction {
+    DoubleTapRouter.route(isDownloadingHistory: download, isAlarmRinging: ringing, tickQuietUntil: quietUntil, lastTapUnix: last, rawData: raw, now: now)
+}
+let tickEnd = tapNow.addingTimeInterval(-1.4)
+check("a tap 1.4 s after the end of a tick is ignored, one after 1.6 s counts",
+      route(quietUntil: tickEnd.addingTimeInterval(TapTick.afterEndSec)) == .dropIgnoredTap(reason: "tick_motor_active") &&
+      route(quietUntil: tickEnd.addingTimeInterval(-0.2 + TapTick.afterEndSec)) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+check("a lost end event never locks taps out for long: 2.6 s after a tick, 5 s when the strap ran too many loops",
+      TapTick.quietSec >= PartnerTouchKind.loopSlotSec + TapTick.afterEndSec && TapTick.quietSec <= 3 &&
+      TapTick.quietIfLongSec >= 3 + TapTick.afterEndSec && TapTick.quietIfLongSec <= 5)
+check("the same tap handed over twice counts once, the next one counts again",
+      route(last: 0x6b2a4b1c) == .dropIgnoredTap(reason: "same_tap") && route(last: 0x6b2a4b1b) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+check("during a download a tap from this moment counts, one from hours ago and one without a clock do not",
+      route(download: true) == .emitRawOnly(strapUnix: 0x6b2a4b1c) && route(download: true, now: tapNow.addingTimeInterval(9)) == .dropHistoryReplay &&
+      route(download: true, now: tapNow.addingTimeInterval(7200)) == .dropHistoryReplay && route(download: true, raw: hexData("001200000070100000")) == .dropHistoryReplay && route(download: true, raw: Data([0])) == .dropHistoryReplay)
+check("a tap stops a ringing alarm in every state, only an old one from a download does not",
+      route(ringing: true) == .silenceRingingAlarm && route(download: true, ringing: true) == .silenceRingingAlarm &&
+      route(ringing: true, quietUntil: tapNow.addingTimeInterval(2), last: 0x6b2a4b1c) == .silenceRingingAlarm && route(download: true, ringing: true, now: tapNow.addingTimeInterval(7200)) == .dropHistoryReplay)
 
 // The strap's own answer, real bytes: started with 15 loops, ran out after 11.34 s
 let firedRaw = hexData("00dfde2f6b90330400000f0000"), endedRaw = hexData("00eade2f6b185f040001000000")
@@ -485,6 +508,22 @@ check("strap answer: 15 loops where one was asked for is caught at the start and
     guard let more = w.fired(firedRaw), more.reason == .tapConfirm, more.loops == 15, w.waitsForEnd(of: id), let l = w.ended(endedRaw) else { return false }
     return abs(l.seconds - 11.34) < 0.01 && !l.stopped && l.seconds > TapTick.tooLongSec && !w.waitsForEnd(of: id) && w.ended(endedRaw) == nil
 }())
+check("buzz row: a tick names itself, its loops and the time after its own tap, a heart names itself", {
+    guard let at = LoopBuzzWatch.strapTime(firedRaw) else { return false }
+    var w = LoopBuzzWatch(); w.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt)
+    var h = LoopBuzzWatch(); h.noteSent(reason: .partnerTouch, patternId: 0, loops: 2, at: firedAt)
+    guard let t = w.rowData(firedRaw, tapAt: at - 0.41), let p = h.rowData(firedRaw, tapAt: at - 0.41), let u = w.rowData(firedRaw, tapAt: nil) else { return false }
+    return t["reason"] as? String == "tap_tick" && t["ms_after_tap"] as? Int == 410 && t["loops_asked"] as? Int == 1 && t["loops"] as? Int == 15 &&
+           p["reason"] as? String == "partner_touch" && p["ms_after_tap"] == nil && u["ms_after_tap"] == nil && JSONSerialization.isValidJSONObject(t)
+}())
+check("buzz row: an alarm buzz and a repeated old event carry no reason", {
+    var old = LoopBuzzWatch(); old.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt.addingTimeInterval(600))
+    var alarm = LoopBuzzWatch(); alarm.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt); alarm.reset()
+    return LoopBuzzWatch().rowData(firedRaw, tapAt: 1) == nil && old.rowData(firedRaw, tapAt: 1) == nil && alarm.rowData(firedRaw, tapAt: 1) == nil
+}())
+check("buzz row: a repeated event keeps the time of the buzz, a strap clock that is off falls back to the phone",
+      LoopBuzzWatch.rowTime(firedRaw, now: firedAt.addingTimeInterval(3 * 3600)).map { abs($0.timeIntervalSince(firedAt)) < 0.01 } ?? false &&
+      LoopBuzzWatch.rowTime(hexData("001200000090330400000f0000"), now: firedAt) == nil && LoopBuzzWatch.rowTime(Data([1]), now: firedAt) == nil)
 check("strap answer: one loop as asked is fine, and a buzz of 0.76 s is no reason to switch off", {
     var w = LoopBuzzWatch()
     w.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt)
@@ -593,8 +632,6 @@ check("double tap during active ringing alarm silences alarm without emitting or
 check("post-alarm bounce within 10s of silencing Smart Nap or wake alarm is dropped (cannot match <30m pre-nap heart)",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-3.5), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "post_alarm_bounce") &&
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-12.0), rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
-check("strap vibration during partner touch motor window cannot self-trigger a false double-tap back",
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, partnerMotorQuietUntil: t0.addingTimeInterval(0.6), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "partner_motor_active"))
 check("live double tap emits raw event with exact strap timestamp only",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
 
