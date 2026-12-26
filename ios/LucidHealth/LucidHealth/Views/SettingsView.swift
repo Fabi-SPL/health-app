@@ -411,7 +411,7 @@ private struct TapBuzzCard: View {
     private var footer: String {
         if let blocked { return blocked }
         if !bleManager.tapTickNote.isEmpty { return bleManager.tapTickNote }
-        return "Stays quiet while you sleep, nap or train, and while an alarm rings."
+        return "Stays quiet while you sleep, nap or train, while an alarm rings, and when the phone is out of reach."
     }
 
     private func length(_ id: Int) -> String {
@@ -423,7 +423,7 @@ private struct TapBuzzCard: View {
         V3Card {
             V3CardHeader(icon: "hand.tap", iconColor: V3.energy, title: "Double tap buzz",
                          trailing: bleManager.tapTickPreset < 0 ? "Off" : "Preset \(bleManager.tapTickPreset)")
-            Text("Tap a number to feel it on your wrist. The last one you tap is the buzz you get after a double tap.")
+            Text("Tap a number to feel it on your wrist. The last one you tap is the buzz you get after a double tap. It means your phone got the tap.")
                 .font(V3Font.text(13)).foregroundStyle(V3.t2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 12)
