@@ -191,6 +191,13 @@ jobs:
           [ "$CRASH_REPORTS" = "0" ] || { echo "::error::DiagnosticReports recorded $CRASH_REPORTS crash(es)"; ls -la ~/Library/Logs/DiagnosticReports/*LucidHealth*; exit 1; }
           echo "ok   12-tap outbox flush + background/foreground relaunch survived with 0 DiagnosticReports"
 
+          # The plain launches above ask for notifications, and that question stays on top of every later screenshot.
+          # A restart clears it, and the -LucidScreen launches never ask.
+          xcrun simctl shutdown "$UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl status_bar "$UDID" override --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
+
           FAIL=""
           EXTRA=""
           # SOFT=1: a server screen shot without the server, kept only as a layout check.
