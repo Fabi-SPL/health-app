@@ -60,6 +60,25 @@ class BLEManager: NSObject, ObservableObject {
     private var lastLivePulseBpm: Int = 0
     private var partnerMotorQuietUntil: Date = .distantPast
     private var partnerTouchWorkItems: [DispatchWorkItem] = []
+
+    // The short buzz after a double tap. The choice lives in UserDefaults, the published values are for the card.
+    static let tapTickPresetKey = "lucid_tap_tick_preset"      // 0 to 6, -1 = off
+    static let tapTickTooLongKey = "lucid_tap_tick_too_long"   // build in which the strap ran far longer than one loop
+    static let wristSleepKey = "lucid_wrist_sleep_minutes"
+    static let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+    @Published var tapTickPreset: Int = BLEManager.activeTapTickPreset.map { Int($0) } ?? -1
+    @Published var tapTickNote: String = ""
+    @Published var tapPresetLengths: [Int: String] = [:]
+    private var presetBeforeTest: Int = 0
+    private var loopBuzzWatch = LoopBuzzWatch()                // under partnerTouchLock
+    private var tickQuietUntil: Date = .distantPast            // bleQueue
+    private var lastTapTickAt: Date?                           // bleQueue
+    private var appIsActive = false                            // bleQueue
+    private lazy var wristSleep: WristSleepRead = {            // bleQueue
+        guard let d = UserDefaults.standard.data(forKey: Self.wristSleepKey),
+              let saved = try? JSONDecoder().decode(WristSleepRead.self, from: d) else { return WristSleepRead() }
+        return saved
+    }()
     private lazy var deliveredPartnerTouchOrder: [String] = {
         UserDefaults.standard.stringArray(forKey: Self.deliveredPartnerTouchIdsKey) ?? []
     }()
@@ -706,6 +725,12 @@ class BLEManager: NSObject, ObservableObject {
         ) { [weak self] _ in
             self?.syncSharedHealthData()
             self?.log("Cold-start widget sync: shared health data written to App Group")
+        }
+
+        for (name, active) in [(UIApplication.didBecomeActiveNotification, true), (UIApplication.willResignActiveNotification, false)] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.bleQueue.async { self?.appIsActive = active }
+            }
         }
 
         // High-frequency broadcast toggle observer — when Fabi flips the toggle
@@ -2639,15 +2664,18 @@ class BLEManager: NSObject, ObservableObject {
     @discardableResult
     private func writeStrapHaptic(
         patternId: UInt8,
+        loops: UInt8? = nil,
         reason: StrapHapticReason,
-        allowPartnerTouch: Bool = false,
+        explicitlyAllowed: Bool = false,
         caller: String = #function
     ) -> Bool {
         guard StrapHapticGate.decide(
             reason: reason,
             allowNapWake: Self.napWakeHapticEnabled,
-            allowPartnerTouch: reason == .partnerTouch && allowPartnerTouch
-        ) else {
+            allowPartnerTouch: explicitlyAllowed,
+            allowTapConfirm: explicitlyAllowed,
+            allowPresetTest: explicitlyAllowed
+        ), let packet = StrapHapticGate.packet(reason: reason, patternId: patternId, loops: loops) else {
             log("HAPTIC BLOCKED: reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
             evt("haptic_blocked", "reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
             return false
@@ -2656,8 +2684,8 @@ class BLEManager: NSObject, ObservableObject {
             log("Cannot run haptics — not connected (reason=\(reason.rawValue))")
             return false
         }
-        log("HAPTIC SENT: reason=\(reason.rawValue) pattern=\(patternId) (CMD 79)")
-        p.writeValue(WhoopProtocol.runHapticsPacket(patternId: patternId), for: c, type: .withResponse)
+        log("HAPTIC SENT: reason=\(reason.rawValue) pattern=\(patternId) loops=\(loops.map(String.init) ?? "strap default") (CMD 79)")
+        p.writeValue(packet, for: c, type: .withResponse)
         endHistoryChunk(reason: "strap_buzz")
         return true
     }
@@ -4116,17 +4144,15 @@ extension BLEManager: CBPeripheralDelegate {
 
             log("Worn: \(worn), Charging: \(charging), Serial: \(serial), FW: \(fwMajor).\(fwMinor), HW: 0x\(String(format: "%02X", hwRev))")
         } else if cmd == WhoopCommand.getAllHapticsPattern.rawValue {
-            // Parse list of available haptic pattern IDs
-            var patterns: [UInt8] = []
-            for i in 0..<packet.data.count {
-                patterns.append(packet.data[packet.data.startIndex + i])
-            }
+            let count = WhoopProtocol.parseHapticPresetCount(packet.data)
+            let hex = packet.data.map { String(format: "%02x", $0) }.joined()
+            let patterns = count.map { (0..<$0).map { UInt8($0) } } ?? []
             DispatchQueue.main.async {
                 self.availablePatterns = patterns
-                self.lastHapticResult = "Found \(patterns.count) patterns: \(patterns.map { String($0) }.joined(separator: ", "))"
+                self.lastHapticResult = count.map { "The strap has \($0) presets" } ?? "Unreadable preset reply \(hex)"
             }
-            log("Haptic patterns: \(patterns.map { String($0) }.joined(separator: ", "))")
-            supabase.pushDebugLog(key: "haptic_patterns", value: "count=\(patterns.count) ids=[\(patterns.map { String($0) }.joined(separator: ","))]")
+            log("Haptic presets: \(count.map(String.init) ?? "?") raw=\(hex)")
+            supabase.pushDebugLog(key: "haptic_patterns", value: "count=\(count.map(String.init) ?? "?") raw=\(hex)")
         } else if cmd == WhoopCommand.runHapticsPattern.rawValue {
             DispatchQueue.main.async {
                 self.lastHapticResult = "Pattern running!"
@@ -4233,9 +4259,11 @@ extension BLEManager: CBPeripheralDelegate {
         case WhoopEvent.hapticsFired.rawValue:
             eventName = "HAPTICS_FIRED"
             supabase.pushWhoopEvent(type: "haptic_fired", rawBytes: packet.data)
+            noteBuzzStarted(packet.data)
         case WhoopEvent.hapticsTerminated.rawValue:
             eventName = "HAPTICS_TERMINATED"
             supabase.pushWhoopEvent(type: "haptics_terminated", rawBytes: packet.data)
+            noteBuzzEnded(packet.data)
         case WhoopEvent.extendedBattery.rawValue:
             eventName = "EXTENDED_BATTERY"
             let parsed = WhoopProtocol.parseExtendedBattery(packet.data)
@@ -4339,11 +4367,14 @@ extension BLEManager: CBPeripheralDelegate {
             isAlarmRinging: isAlarmRinging,
             lastAlarmSilenceAt: doubleTapDebounce == .distantPast ? nil : doubleTapDebounce,
             partnerMotorQuietUntil: quietUntilSnap,
+            tickQuietUntil: tickQuietUntil,
             rawData: packet.data,
             now: now
         ) {
         case .dropHistoryReplay:
             log("Double tap ignored — history sync in progress (replayed event)")
+            let age = Int(now.timeIntervalSince1970) - Int(WhoopProtocol.parseDoubleTapTimestamp(packet.data, fallback: now))
+            if abs(age) < 60 { evt("tap_tick", "held=history_download age=\(age) saved=false") }
             return
         case .silenceRingingAlarm:
             stopAlarm(reason: "double_tap")
@@ -4351,15 +4382,18 @@ extension BLEManager: CBPeripheralDelegate {
             return
         case .dropIgnoredTap(let ignoreReason):
             log("Double tap ignored — \(ignoreReason)")
+            evt("tap_tick", "held=\(ignoreReason) saved=false")
             return
         case .emitRawOnly(let strapUnix):
             let tapDate = Date(timeIntervalSince1970: TimeInterval(strapUnix))
-            log("RAW DOUBLE_TAP received (strap_unix=\(strapUnix), logging/haptic/notification disabled)")
+            log("RAW DOUBLE_TAP received (strap_unix=\(strapUnix))")
+            // Writes the tap to disk before it returns, so the buzz never confirms a tap that a crash could still lose.
             supabase.pushWhoopEvent(
                 type: "double_tap",
                 data: ["strap_unix": Int(strapUnix), "hr": heartRate, "is_worn": isWorn],
                 rawBytes: packet.data
             )
+            confirmTap(strapUnix: strapUnix, now: now)
             let rawCopy = packet.data
             let hrSnap = heartRate
             let wornSnap = isWorn
@@ -4378,6 +4412,147 @@ extension BLEManager: CBPeripheralDelegate {
                     ]
                 )
             }
+        }
+    }
+
+    /// One short buzz: the tap was registered and saved. It says nothing about who saw it.
+    private func confirmTap(strapUnix: UInt32, now: Date) {
+        let preset = Self.activeTapTickPreset
+        let sleep = wristSleep.state(at: now)
+        let age = now.timeIntervalSince1970 - Double(strapUnix)
+        if let held = TapTick.heldReason(
+            preset: preset,
+            tapAge: age,
+            gate: evaluateLocalPartnerTouchGate(now: now, downloading: isDownloadingHistory),
+            sleep: sleep,
+            appActive: appIsActive,
+            sinceLastTick: lastTapTickAt.map { now.timeIntervalSince($0) }
+        ) {
+            evt("tap_tick", "held=\(held) sleep=\(sleep.rawValue) age=\(Int(age)) saved=true")
+            return
+        }
+        guard let preset else { return }
+        tickQuietUntil = now.addingTimeInterval(TapTick.quietSec)
+        guard sendLoopBuzz(patternId: preset, loops: TapTick.loops, reason: .tapConfirm) else {
+            tickQuietUntil = .distantPast
+            evt("tap_tick", "held=not_written sleep=\(sleep.rawValue) saved=true")
+            return
+        }
+        lastTapTickAt = now
+        evt("tap_tick", "sent preset=\(preset) sleep=\(sleep.rawValue) saved=true")
+    }
+
+    private static var activeTapTickPreset: UInt8? {
+        let d = UserDefaults.standard
+        guard d.string(forKey: tapTickTooLongKey) != appBuild else { return nil }
+        return UInt8(exactly: d.object(forKey: tapTickPresetKey) as? Int ?? 0)
+    }
+
+    private func sendLoopBuzz(patternId: UInt8, loops: UInt8, reason: StrapHapticReason) -> Bool {
+        partnerTouchLock.lock()
+        let id = loopBuzzWatch.noteSent(reason: reason, patternId: patternId, loops: loops, at: Date())
+        partnerTouchLock.unlock()
+        guard writeStrapHaptic(patternId: patternId, loops: loops, reason: reason, explicitlyAllowed: true) else {
+            partnerTouchLock.lock()
+            loopBuzzWatch.reset()
+            partnerTouchLock.unlock()
+            return false
+        }
+        // A net, not the way a buzz ends: one loop of preset 1 runs for about 8 s, and a strap that ignores the loop
+        // count would run 11 s. An alarm that starts meanwhile cancels it.
+        let net = DispatchWorkItem { [weak self] in
+            guard let self, !self.isAlarmRinging else { return }
+            self.partnerTouchLock.lock()
+            let running = self.loopBuzzWatch.waitsForEnd(of: id)
+            self.partnerTouchLock.unlock()
+            if running { self.forceStopHaptics() }
+        }
+        partnerTouchLock.lock()
+        partnerTouchWorkItems.append(net)
+        partnerTouchLock.unlock()
+        bleQueue.asyncAfter(wallDeadline: .now() + 3, execute: net)
+        return true
+    }
+
+    private func noteBuzzStarted(_ data: Data) {
+        partnerTouchLock.lock()
+        let more = loopBuzzWatch.fired(data)
+        partnerTouchLock.unlock()
+        guard let more else { return }
+        evt("loop_buzz_wrong", "reason=\(more.reason.rawValue) strap_loops=\(more.loops)")
+    }
+
+    private func noteBuzzEnded(_ data: Data) {
+        partnerTouchLock.lock()
+        let length = loopBuzzWatch.ended(data)
+        partnerTouchLock.unlock()
+        guard let length else { return }
+        let sec = String(format: "%.2f", length.seconds)
+        evt("loop_buzz_end", "reason=\(length.reason.rawValue) preset=\(length.patternId) loops=\(length.loops) seconds=\(sec) stopped=\(length.stopped)")
+        let tooLong = length.seconds > TapTick.tooLongSec
+        if length.reason == .tapConfirm && tooLong { switchTapTickOff(why: "the strap buzzed \(sec) s") }
+        guard length.reason == .presetTest else { return }
+        let id = Int(length.patternId)
+        let label = tooLong && length.stopped ? "over 3 s" : String(format: "%.1f s", length.seconds)
+        DispatchQueue.main.async {
+            self.tapPresetLengths[id] = label
+            guard tooLong, self.tapTickPreset == id else { return }
+            self.saveTapPreset(self.presetBeforeTest == id ? 0 : self.presetBeforeTest)
+            self.tapTickNote = "Preset \(id) is too long for a tap. Your buzz is \(self.tapTickPreset < 0 ? "off" : "preset \(self.tapTickPreset)") again."
+        }
+    }
+
+    private func switchTapTickOff(why: String) {
+        UserDefaults.standard.set(Self.appBuild, forKey: Self.tapTickTooLongKey)
+        evt("tap_tick_off", why)
+        DispatchQueue.main.async {
+            self.tapTickPreset = -1
+            self.tapTickNote = "Switched off: \(why)."
+        }
+    }
+
+    private func saveTapPreset(_ id: Int) {
+        UserDefaults.standard.set(id, forKey: Self.tapTickPresetKey)
+        UserDefaults.standard.removeObject(forKey: Self.tapTickTooLongKey)
+        tapTickPreset = id
+    }
+
+    /// From the card: play one preset once and make it the buzz after a double tap. -1 switches it off.
+    func pickTapPreset(_ id: Int) {
+        if tapTickPreset != id { presetBeforeTest = tapTickPreset }
+        saveTapPreset(id)
+        tapTickNote = ""
+        evt("tap_tick_choice", "preset=\(id)")
+        guard let preset = UInt8(exactly: id), TapTick.presets.contains(preset) else { return }
+        bleQueue.async { [weak self] in self?.playTapPreset(preset) }
+    }
+
+    private func playTapPreset(_ preset: UInt8) {
+        let now = Date()
+        let gate = evaluateLocalPartnerTouchGate(now: now, downloading: isDownloadingHistory)
+        guard gate == .allowed, partnerMotorQuietUntilSnapshot().map({ now >= $0 }) ?? true else {
+            let why = Self.presetHeldText(gate)
+            evt("preset_test_held", gate.rawValue)
+            DispatchQueue.main.async { self.tapTickNote = why }
+            return
+        }
+        tickQuietUntil = now.addingTimeInterval(4)
+        guard sendLoopBuzz(patternId: preset, loops: TapTick.loops, reason: .presetTest) else {
+            tickQuietUntil = .distantPast
+            return
+        }
+    }
+
+    private static func presetHeldText(_ gate: PartnerTouchBlockReason) -> String {
+        switch gate {
+        case .notStreaming:        return "Not played, the strap isn't connected."
+        case .strapOffWrist:       return "Not played, put the strap on first."
+        case .historySyncing:      return "Not played, the strap is sending old data. Try again in a minute."
+        case .alarmRinging:        return "Not played while an alarm rings."
+        case .napActive:           return "Not played while a nap runs."
+        case .workoutActive:       return "Not played during a workout."
+        case .missingOrStalePulse: return "Not played, no live pulse yet. Try again in a moment."
+        default:                   return "Not played, the strap is busy. Try again."
         }
     }
 
@@ -5493,7 +5668,8 @@ extension BLEManager: CBPeripheralDelegate {
         Task { [weak self] in await self?.refreshNapStatus() }
     }
 
-    private func evaluateLocalPartnerTouchGate(now: Date = Date()) -> PartnerTouchBlockReason {
+    /// downloading: a tick only has to wait for the download itself, a heart also for the upload behind it.
+    private func evaluateLocalPartnerTouchGate(now: Date = Date(), downloading: Bool? = nil) -> PartnerTouchBlockReason {
         let manualOrOptical = manualActivityType != nil || opticalModeActive
         return PartnerTouchGate.evaluateLocalPreconditions(
             isStreaming: connectionState == .streaming,
@@ -5501,7 +5677,7 @@ extension BLEManager: CBPeripheralDelegate {
             isWorn: isWorn,
             heartRate: lastLivePulseBpm,
             lastPulseAt: lastLivePulseAt,
-            isDownloadingHistory: isDownloadingHistory || isHistorySyncing || historyUploadInFlight,
+            isDownloadingHistory: downloading ?? (isDownloadingHistory || isHistorySyncing || historyUploadInFlight),
             isAlarmRinging: isAlarmRinging || isNapAlarmRinging,
             isNapActive: napArmed || activeNap != nil || isNapAlarmRinging,
             isWorkoutActive: LiveWorkout.isOn || manualOrOptical,
@@ -5520,6 +5696,7 @@ extension BLEManager: CBPeripheralDelegate {
         let items = partnerTouchWorkItems
         partnerTouchWorkItems.removeAll()
         partnerMotorQuietUntil = .distantPast
+        loopBuzzWatch.reset()
         partnerTouchLock.unlock()
         items.forEach { $0.cancel() }
         if stopMotor { forceStopHaptics() }
@@ -5600,13 +5777,18 @@ extension BLEManager: CBPeripheralDelegate {
             evt("partner_touch_suppressed", "reason=\(verdict.rawValue) kind=\(touch.kind.rawValue)")
             return
         }
-        let windows = touch.kind.pulseWindows
-        guard let first = windows.first else { return }
+        // Not acknowledged yet, so the server hands the same heart out again a few seconds later.
+        guard now >= tickQuietUntil else {
+            evt("partner_touch_suppressed", "reason=tick_motor_active kind=\(touch.kind.rawValue)")
+            return
+        }
+        let bursts = touch.kind.bursts
+        guard let first = bursts.first else { return }
         cancelPartnerTouchSequence(stopMotor: false)
         partnerTouchLock.lock()
         partnerMotorQuietUntil = now.addingTimeInterval(touch.kind.selfMotorQuietSec)
         partnerTouchLock.unlock()
-        guard writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true) else {
+        guard sendLoopBuzz(patternId: 0, loops: first.loops, reason: .partnerTouch) else {
             partnerTouchLock.lock()
             partnerMotorQuietUntil = .distantPast
             partnerTouchLock.unlock()
@@ -5616,28 +5798,26 @@ extension BLEManager: CBPeripheralDelegate {
         evt("partner_touch_buzzed", "kind=\(touch.kind.rawValue) id=\(touch.id.prefix(8))")
         Task { [weak self] in await self?.acknowledgePartnerTouchDelivered(id: touch.id) }
 
-        func scheduleStep(after sec: Double, _ block: @escaping () -> Void) {
-            let item = DispatchWorkItem(block: block)
+        // Wall clock: the default clock stands still while the phone sleeps.
+        let startedAt = DispatchWallTime.now()
+        let began = Date()
+        for burst in bursts.dropFirst() {
+            let plannedAt = began.addingTimeInterval(burst.start)
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let late = Date().timeIntervalSince(plannedAt)
+                let gate = self.evaluateLocalPartnerTouchGate(now: Date())
+                guard PartnerTouchKind.stillFits(plannedAt: plannedAt, now: Date()), gate == .allowed else {
+                    self.evt("partner_touch_half_dropped", "kind=\(touch.kind.rawValue) late=\(String(format: "%.1f", late)) gate=\(gate.rawValue)")
+                    self.cancelPartnerTouchSequence(stopMotor: false)
+                    return
+                }
+                _ = self.sendLoopBuzz(patternId: 0, loops: burst.loops, reason: .partnerTouch)
+            }
             partnerTouchLock.lock()
             partnerTouchWorkItems.append(item)
             partnerTouchLock.unlock()
-            bleQueue.asyncAfter(deadline: .now() + sec, execute: item)
-        }
-
-        scheduleStep(after: first.stop) { [weak self] in
-            self?.forceStopHaptics()
-        }
-        for w in windows.dropFirst() {
-            scheduleStep(after: w.start) { [weak self] in
-                guard let self, self.evaluateLocalPartnerTouchGate(now: Date()) == .allowed else {
-                    self?.cancelPartnerTouchSequence(stopMotor: true)
-                    return
-                }
-                _ = self.writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true)
-            }
-            scheduleStep(after: w.stop) { [weak self] in
-                self?.forceStopHaptics()
-            }
+            bleQueue.asyncAfter(wallDeadline: startedAt + burst.start, execute: item)
         }
     }
 
@@ -5937,6 +6117,10 @@ extension BLEManager: CBPeripheralDelegate {
                 JogZoneCoach.shared.feed(Int(reading.heartRate))
                 GymRestCoach.shared.feed(Int(reading.heartRate))
                 pollActiveNapIfNeeded()
+                if wristSleep.add(hr: Int(reading.heartRate), hasBeats: !reading.rrIntervals.isEmpty, at: Date()),
+                   let d = try? JSONEncoder().encode(wristSleep) {
+                    UserDefaults.standard.set(d, forKey: Self.wristSleepKey)
+                }
                 pollPartnerTouchIfNeeded()
                 sampleRSSI()
                 healthEngine.updateStrain(hr: Int(reading.heartRate))

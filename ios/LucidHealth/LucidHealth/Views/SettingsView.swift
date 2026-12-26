@@ -333,6 +333,7 @@ struct DiagnosticsView: View {
             V3.sheet.ignoresSafeArea()
             ScrollView {
                 LazyVStack(spacing: 12) {
+                    TapBuzzCard(bleManager: bleManager)
                     deviceTelemetryCard
                     SkinTempDiagnosticsCard(bleManager: bleManager)
                     AllStreamsDiagnosticsCard(bleManager: bleManager)
@@ -389,6 +390,73 @@ struct DiagnosticsView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Buzz after a double tap
+
+/// Plays each strap preset once and keeps the last one picked as the buzz after a double tap.
+private struct TapBuzzCard: View {
+    @ObservedObject var bleManager: BLEManager
+
+    private var isShot: Bool { LucidScreen.current == .strapBuzz }
+
+    private var blocked: String? {
+        if isShot { return nil }
+        if bleManager.napArmed { return "Locked while a nap runs." }
+        if bleManager.connectionState != .streaming { return "Locked until the strap is connected." }
+        return nil
+    }
+
+    private var footer: String {
+        if let blocked { return blocked }
+        if !bleManager.tapTickNote.isEmpty { return bleManager.tapTickNote }
+        return "Stays quiet while you sleep, nap or train, and while an alarm rings."
+    }
+
+    private func length(_ id: Int) -> String {
+        if isShot { return [0: "0.8 s", 1: "over 3 s", 2: "1.0 s"][id] ?? "not felt yet" }
+        return bleManager.tapPresetLengths[id] ?? "not felt yet"
+    }
+
+    var body: some View {
+        V3Card {
+            V3CardHeader(icon: "hand.tap", iconColor: V3.energy, title: "Double tap buzz",
+                         trailing: bleManager.tapTickPreset < 0 ? "Off" : "Preset \(bleManager.tapTickPreset)")
+            Text("Tap a number to feel it on your wrist. The last one you tap is the buzz you get after a double tap.")
+                .font(V3Font.text(13)).foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 12)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                tile(-1, "Off", "no buzz")
+                ForEach(TapTick.presets.map { Int($0) }, id: \.self) { id in
+                    tile(id, "\(id)", length(id))
+                        .disabled(blocked != nil)
+                        .opacity(blocked == nil ? 1 : 0.45)
+                }
+            }
+            Text(footer)
+                .font(V3Font.text(12)).foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
+        }
+    }
+
+    private func tile(_ id: Int, _ title: String, _ detail: String) -> some View {
+        let on = bleManager.tapTickPreset == id
+        return Button { bleManager.pickTapPreset(id) } label: {
+            VStack(spacing: 3) {
+                Text(title).font(V3Font.num(17, .semibold)).foregroundStyle(on ? V3.ink : V3.t1)
+                Text(detail).font(V3Font.text(11)).foregroundStyle(on ? V3.ink.opacity(0.7) : V3.t2)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(on ? V3.t1 : V3.card2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(id < 0 ? "Off" : "Preset \(id), \(detail)")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 

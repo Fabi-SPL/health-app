@@ -17,8 +17,10 @@ grep -q 'self.logPushBuffer.count > 2_000' "$BLE" || { echo "FAIL BLEManager mis
 echo "ok   static guard: no CBConnectPeripheralOptionEnableAutoReconnect + exponential backoff + 2k log cap"
 
 # Static regression guard on Whoop strap haptic gate & double-tap consumer shutdown
-RUN_HAPTIC_CALLS=$(grep -v '^[[:space:]]*//' "$BLE" | grep -c 'WhoopProtocol\.runHapticsPacket' || true)
-[ "$RUN_HAPTIC_CALLS" = "1" ] || { echo "FAIL expected exactly 1 WhoopProtocol.runHapticsPacket call in BLEManager (found $RUN_HAPTIC_CALLS)"; exit 1; }
+# The gate builds the bytes, so nothing in BLEManager can hand the alarm a loop count or buzz past the gate.
+DIRECT_HAPTIC=$(grep -v '^[[:space:]]*//' "$BLE" | grep -c 'runHapticsPacket\|loopHapticsPacket' || true)
+GATED_HAPTIC=$(grep -v '^[[:space:]]*//' "$BLE" | grep -c 'StrapHapticGate\.packet(' || true)
+[ "$DIRECT_HAPTIC" = "0" ] && [ "$GATED_HAPTIC" = "1" ] || { echo "FAIL expected one gated CMD 79 write in BLEManager (direct $DIRECT_HAPTIC, gated $GATED_HAPTIC)"; exit 1; }
 if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'sendQuickTagNotification'; then
   echo "FAIL sendQuickTagNotification still present in BLEManager"
   exit 1
@@ -65,6 +67,23 @@ HEND=$(code "$BLE" | awk '/case 2: \/\/ META_HISTORY_END/{p=1} /case 3: \/\/ MET
 [ "$(echo "$HEND" | grep -n 'persistRecords()' | head -1 | cut -d: -f1)" -lt "$(echo "$HEND" | grep -n 'historyAckPacket' | head -1 | cut -d: -f1)" ] || fail "full strap records are no longer saved before the ack"
 code "$BLE" | grep -c 'historyRecordBytes.append(packet.data)' >/dev/null || fail "full strap records are thrown away again"
 echo "ok   static guard: pulse first, covered minutes before the pause, buzz ends the chunk, no 2A37, records saved before the ack"
+
+# Short buzzes: one sender may open the gate, the tap is saved before its buzz, the alarm knows nothing of loops
+[ "$(code "$BLE" | grep -c 'explicitlyAllowed: true')" = "1" ] || fail "more than one place opens the gate for short buzzes"
+[ "$(code "$BLE" | grep -c 'reason: \.tapConfirm')" = "1" ] || fail "the tap buzz is sent from more than one place"
+TAP=$(code "$BLE" | awk '/private func handleDoubleTap\(/{p=1} /private func confirmTap\(/{p=0} p')
+[ "$(echo "$TAP" | grep -n 'type: "double_tap"' | head -1 | cut -d: -f1)" -lt "$(echo "$TAP" | grep -n 'confirmTap(' | head -1 | cut -d: -f1)" ] || fail "the tap buzzes before it is saved"
+[ "$(echo "$TAP" | grep -c 'confirmTap(')" = "1" ] || fail "the tap buzz runs outside the plain tap"
+code "$SB" | awk '/func enqueueAndFlushDoubleTap\(/{p=1} /Task \{ await flushPendingDoubleTaps/{p=0} p' | grep -q 'doubleTapIO\.sync' || fail "the tap is no longer written to disk before the call returns"
+RAMP=$(code "$BLE" | awk '/func fireWakeHapticRamp\(/{p=1} /func cancelWakeHapticRamp\(/{p=0} p')
+echo "$RAMP" | grep -q 'cancelPartnerTouchSequence(stopMotor: false)' || fail "an alarm no longer clears short buzzes and their stop"
+[ "$(echo "$RAMP" | grep -c 'loops\|sendLoopBuzz\|tickQuietUntil\|lastTapTickAt')" = "0" ] || fail "the alarm depends on the short buzz code"
+AWAKE=$(code "$BLE" | awk '/func imAwake\(\)/{p=1} /func fireWakeHapticRamp\(/{p=0} p')
+[ "$(echo "$AWAKE" | grep -c 'sendLoopBuzz\|writeStrapHaptic\|sendHapticRaw\|confirmTap')" = "0" ] || fail "I'm awake buzzes again"
+HEART=$(code "$BLE" | awk '/private func deliverPartnerTouchIfEligible\(/{p=1} /private func scheduleSmartWakeBackup\(/{p=0} p')
+echo "$HEART" | grep -q 'asyncAfter(wallDeadline:' || fail "the pause inside a heart is off the wall clock"
+[ "$(echo "$HEART" | grep -c 'forceStopHaptics\|asyncAfter(deadline:')" = "0" ] || fail "a heart is ended by a timed stop again"
+echo "ok   static guard: one sender for short buzzes, tap saved before its buzz, alarm and I'm awake untouched, hearts on the wall clock"
 
 OUT=$(mktemp -d)
 {
@@ -364,8 +383,130 @@ check("haptic gate denies partnerTouch by default and allows only behind explici
       StrapHapticGate.decide(reason: .partnerTouch, allowNapWake: true, allowPartnerTouch: false) == false &&
       StrapHapticGate.decide(reason: .partnerTouch, allowNapWake: true, allowPartnerTouch: true) == true)
 let deniedReasons: [StrapHapticReason] = [.imAwake, .doubleTap, .preAlarmMicroPing, .workoutCoach, .lowBattery, .strainLimit, .reconnect, .debugTest]
-check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest even when partnerTouch allowed",
-      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true, allowPartnerTouch: true) })
+check("haptic gate denies imAwake, doubleTap, preAlarmMicroPing, workoutCoach, lowBattery, strainLimit, reconnect, debugTest with every flag open",
+      deniedReasons.allSatisfy { !StrapHapticGate.decide(reason: $0, allowNapWake: true, allowPartnerTouch: true, allowTapConfirm: true, allowPresetTest: true) })
+check("tap confirm and preset test are denied by default and open only behind their own flag",
+      !StrapHapticGate.decide(reason: .tapConfirm) && !StrapHapticGate.decide(reason: .presetTest) &&
+      !StrapHapticGate.decide(reason: .tapConfirm, allowPartnerTouch: true, allowPresetTest: true) &&
+      !StrapHapticGate.decide(reason: .presetTest, allowPartnerTouch: true, allowTapConfirm: true) &&
+      StrapHapticGate.decide(reason: .tapConfirm, allowTapConfirm: true) &&
+      StrapHapticGate.decide(reason: .presetTest, allowPresetTest: true))
+check("every reason is covered by a gate test",
+      Set(StrapHapticReason.allCases) == Set(deniedReasons + [.smartAlarm, .napWake, .partnerTouch, .tapConfirm, .presetTest]))
+
+func hex(_ d: Data?) -> String { d.map { $0.map { String(format: "%02x", $0) }.joined() } ?? "nil" }
+// Bytes worked out apart from the app (CRC-8 0x07, zlib CRC-32). A loop count here would cut his wake-up to one short buzz.
+let alarmBytes: [(UInt8, String)] = [(0, "aa0800a8230a4f00d009b5e9"), (1, "aa0800a8230a4f014639b29e"), (2, "aa0800a8230a4f02fc68bb07")]
+check("wake alarm and nap wake send today's exact one-byte command for patterns 0, 1 and 2, even if a caller passes loops",
+      alarmBytes.allSatisfy { p, want in
+          [StrapHapticReason.smartAlarm, .napWake].allSatisfy { r in
+              hex(StrapHapticGate.packet(reason: r, patternId: p, loops: nil)) == want &&
+              hex(StrapHapticGate.packet(reason: r, patternId: p, loops: 1)) == want
+          } && hex(WhoopProtocol.runHapticsPacket(patternId: p)) == want
+      })
+check("short buzzes send [pattern, loops, 0, 0, 0] and nothing at all without a loop count",
+      hex(StrapHapticGate.packet(reason: .tapConfirm, patternId: 0, loops: 1)) == "aa0c00fc230a4f00010000004e3a19f0" &&
+      hex(StrapHapticGate.packet(reason: .partnerTouch, patternId: 0, loops: 2)) == "aa0c00fc230a4f0002000000a095ace2" &&
+      hex(StrapHapticGate.packet(reason: .presetTest, patternId: 6, loops: 1)) == "aa0c00fc230a4f0601000000eecf597f" &&
+      [StrapHapticReason.tapConfirm, .partnerTouch, .presetTest].allSatisfy {
+          StrapHapticGate.packet(reason: $0, patternId: 0, loops: nil) == nil && StrapHapticGate.packet(reason: $0, patternId: 0, loops: 0) == nil
+      })
+check("the five-byte command survives its own framing check",
+      WhoopProtocol.parsePacket(WhoopProtocol.loopHapticsPacket(patternId: 3, loops: 1)).map { $0.cmd == 79 && [UInt8]($0.data) == [3, 1, 0, 0, 0] } ?? false)
+check("the preset reply reads as 7 presets, not as five ids",
+      WhoopProtocol.parseHapticPresetCount(hexData("0a01070020")) == 7 && WhoopProtocol.parseHapticPresetCount(hexData("0a01070000")) == 7 &&
+      WhoopProtocol.parseHapticPresetCount(hexData("0a00")) == nil && WhoopProtocol.parseHapticPresetCount(hexData("0a02070020")) == nil)
+
+// Her hearts: the strap counts the loops, so no stop has to arrive in time
+check("three hearts, three loop patterns: 2, 1 pause 1, 2 pause 2",
+      PartnerTouchKind.long.bursts.map(\.loops) == [2] && PartnerTouchKind.double.bursts.map(\.loops) == [1, 1] && PartnerTouchKind.beat.bursts.map(\.loops) == [2, 2])
+check("every pause is longer than the buzz before it, and the quiet time covers the whole heart",
+      PartnerTouchKind.allCases.allSatisfy { k in
+          zip(k.bursts, k.bursts.dropFirst()).allSatisfy { a, b in b.start >= a.start + Double(a.loops) * PartnerTouchKind.loopSlotSec + 0.4 } &&
+          k.selfMotorQuietSec >= (k.bursts.last.map { $0.start + Double($0.loops) * PartnerTouchKind.loopSlotSec } ?? 99)
+      })
+check("a second half that comes over 1.5 s late is dropped",
+      PartnerTouchKind.stillFits(plannedAt: t0, now: t0.addingTimeInterval(0.1)) && PartnerTouchKind.stillFits(plannedAt: t0, now: t0.addingTimeInterval(1.4)) &&
+      !PartnerTouchKind.stillFits(plannedAt: t0, now: t0.addingTimeInterval(1.6)) && !PartnerTouchKind.stillFits(plannedAt: t0, now: t0.addingTimeInterval(240)))
+
+// Asleep, awake or not known, from the pulse on the phone. t0 is 23:13 in Berlin, t0 + 16 h is 15:13.
+let berlin = TimeZone(identifier: "Europe/Berlin")!
+enum Wrist { case sleeping, up }
+func wrist(_ parts: [(Wrist, Int)], until end: Date) -> WristSleepRead {
+    var w = WristSleepRead(); var at = end.addingTimeInterval(-60 * Double(parts.reduce(0) { $0 + $1.1 }))
+    for (kind, minutes) in parts { for i in 0..<(minutes * 60) {
+        let wobble = i % 3 - 1
+        w.add(hr: kind == .sleeping ? 52 + wobble : 78 + wobble * 6, hasBeats: kind == .sleeping ? i % 10 != 0 : i % 10 == 0, at: at)
+        at = at.addingTimeInterval(1)
+    } }
+    return w
+}
+func read(_ parts: [(Wrist, Int)], _ end: Date) -> WristSleepRead.State { wrist(parts, until: end).state(at: end, timeZone: berlin) }
+let day = t0.addingTimeInterval(16 * 3600)
+check("wrist sleep: a night of quiet minutes is asleep, an evening of moving minutes is awake",
+      read([(.sleeping, 40)], t0) == .asleep && read([(.up, 40)], t0) == .awake)
+check("wrist sleep: turning over for 3 min stays asleep, 10 min up is awake", read([(.sleeping, 40), (.up, 3)], t0) == .asleep && read([(.sleeping, 40), (.up, 10)], t0) == .awake)
+check("wrist sleep: nothing or 5 min after a cold start is not known, never awake",
+      WristSleepRead().state(at: t0, timeZone: berlin) == .unknown && read([(.up, 5)], t0) == .unknown)
+check("wrist sleep: a day nap is asleep, 9 quiet minutes after a cold start are not known, a desk hour is awake",
+      read([(.sleeping, 35)], day) == .asleep && read([(.sleeping, 9)], day) == .unknown && read([(.up, 20), (.sleeping, 12), (.up, 8)], day) == .awake)
+check("wrist sleep: a 12 min hole in the pulse is not known",
+      wrist([(.up, 40)], until: t0).state(at: t0.addingTimeInterval(12 * 60), timeZone: berlin) == .unknown)
+check("wrist sleep: survives an app restart in the night and keeps 70 min at most", {
+    let w = wrist([(.sleeping, 100)], until: t0)
+    guard let d = try? JSONEncoder().encode(w), let back = try? JSONDecoder().decode(WristSleepRead.self, from: d) else { return false }
+    return back == w && w.minutes.count <= WristSleepRead.keepMinutes + 1 && d.count < 8_000 && back.state(at: t0.addingTimeInterval(120), timeZone: berlin) == .asleep
+}())
+
+// The buzz after a double tap
+func tick(preset: UInt8? = 0, age: TimeInterval = 0.4, gate: PartnerTouchBlockReason = .allowed, sleep: WristSleepRead.State = .awake,
+          open: Bool = false, since: TimeInterval? = nil) -> String? {
+    TapTick.heldReason(preset: preset, tapAge: age, gate: gate, sleep: sleep, appActive: open, sinceLastTick: since)
+}
+check("tick: a live tap while awake buzzes", tick() == nil && tick(since: 3.1) == nil)
+check("tick: never asleep, not even with the app open; not known is quiet unless he has the app open",
+      tick(sleep: .asleep) == "asleep" && tick(sleep: .asleep, open: true) == "asleep" && tick(sleep: .unknown) == "sleep_unknown" && tick(sleep: .unknown, open: true) == nil)
+check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link all hold it, with their name",
+      [PartnerTouchBlockReason.alarmRinging, .napActive, .workoutActive, .historySyncing, .strapOffWrist, .missingOrStalePulse, .notStreaming].allSatisfy { tick(gate: $0, open: true) == $0.rawValue })
+check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200, open: true) == "late_tap" && tick(age: -60) == "late_tap")
+check("tick: at most once in 3 s, off means off", tick(since: 0.5) == "too_soon" && tick(since: 2.9) == "too_soon" && tick(preset: nil) == "off" && tick(preset: 7) == "off")
+let tapDuringTick = hexData("001c4b2a6b70100000")
+check("a shake from the tick itself is no second tap, and an alarm tap goes through even then",
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(1), rawData: tapDuringTick, now: t0) == .dropIgnoredTap(reason: "tick_motor_active") &&
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, partnerMotorQuietUntil: t0.addingTimeInterval(1), tickQuietUntil: t0.addingTimeInterval(1), rawData: tapDuringTick, now: t0) == .silenceRingingAlarm &&
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(-0.1), rawData: tapDuringTick, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+
+// The strap's own answer, real bytes: started with 15 loops, ran out after 11.34 s
+let firedRaw = hexData("00dfde2f6b90330400000f0000"), endedRaw = hexData("00eade2f6b185f040001000000")
+let firedAt = Date(timeIntervalSince1970: Double(0x6b2fdedf) + 0.4)
+check("strap answer: 15 loops where one was asked for is caught at the start and measured at the end", {
+    var w = LoopBuzzWatch()
+    let id = w.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt)
+    guard let more = w.fired(firedRaw), more.reason == .tapConfirm, more.loops == 15, w.waitsForEnd(of: id), let l = w.ended(endedRaw) else { return false }
+    return abs(l.seconds - 11.34) < 0.01 && !l.stopped && l.seconds > TapTick.tooLongSec && !w.waitsForEnd(of: id) && w.ended(endedRaw) == nil
+}())
+check("strap answer: one loop as asked is fine, and a buzz of 0.76 s is no reason to switch off", {
+    var w = LoopBuzzWatch()
+    w.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt)
+    guard w.fired(hexData("00dfde2f6b9033040000010000")) == nil, let l = w.ended(hexData("00e0de2f6bd714040001000000")) else { return false }
+    return abs(l.seconds - 0.76) < 0.01 && l.seconds < TapTick.tooLongSec
+}())
+check("strap answer: the stop net of a first half never cuts the second half, and an alarm disarms it", {
+    var w = LoopBuzzWatch()
+    let first = w.noteSent(reason: .partnerTouch, patternId: 0, loops: 2, at: firedAt)
+    let second = w.noteSent(reason: .partnerTouch, patternId: 0, loops: 2, at: firedAt.addingTimeInterval(2.1))
+    let ok = !w.waitsForEnd(of: first) && w.waitsForEnd(of: second)
+    w.reset()
+    return ok && !w.waitsForEnd(of: second)
+}())
+check("strap answer: an alarm buzz, an old event and another pattern are never taken for ours", {
+    var none = LoopBuzzWatch()
+    var old = LoopBuzzWatch(); old.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt.addingTimeInterval(600))
+    var other = LoopBuzzWatch(); other.noteSent(reason: .presetTest, patternId: 3, loops: 1, at: firedAt)
+    var alarm = LoopBuzzWatch(); alarm.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt); alarm.reset()
+    return none.fired(firedRaw) == nil && old.fired(firedRaw) == nil && other.fired(firedRaw) == nil && alarm.fired(firedRaw) == nil &&
+           none.ended(endedRaw) == nil && old.ended(endedRaw) == nil && alarm.ended(endedRaw) == nil && LoopBuzzWatch.parse(Data([1, 2])) == nil
+}())
 
 check("PartnerTouchGate allows fresh awake server decision with live worn pulse and no alarm/nap/workout",
       PartnerTouchGate.evaluateDelivery(

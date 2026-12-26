@@ -240,6 +240,7 @@ jobs:
             shoot 02-health health 15 soft
             shoot 03-strain strain 15 soft
             shoot 04-insights insights 15 soft
+            shoot 20-strap-buzz strap-buzz 15
             xcrun simctl ui "$UDID" appearance light
             shoot 15l-activities-light activities 15
             shoot 16l-activity-route-light activity-route 20
@@ -254,6 +255,7 @@ jobs:
             shoot 19fl-live-gym-light live-gym 18
             shoot 08-today-light today 15 soft
             shoot 08g-nap-armed-light nap-armed 15 soft
+            shoot 20l-strap-buzz-light strap-buzz 15
             shoot 08c-health-light health 15 soft
             shoot 08d-strain-light strain 15 soft
             shoot 08f-insights-light insights 15 soft
