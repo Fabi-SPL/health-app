@@ -2186,6 +2186,29 @@ class SupabaseClient {
         }
     }
 
+    /// Full strap records, 93 bytes each, back to back. Nil when the server stored them, otherwise what went wrong.
+    func pushStrapRecords(_ data: Data) async -> String? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken else { return "no login" }
+            var req = URLRequest(url: URL(string: "\(baseURL)/rest/v1/rpc/strap_records_in")!)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 60
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["p_b64": data.base64EncodedString()])
+            let (body, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code < 300, code >= 200 else {
+                return "http \(code) \(String(data: body, encoding: .utf8)?.prefix(120) ?? "")"
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     // MARK: - Fetch Health Baseline
 
     /// Fetch personal RHR/HRV baseline from health_metrics (last 14 good nights)

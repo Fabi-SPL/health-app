@@ -60,7 +60,11 @@ PAUSE=$(code "$BLE" | awk '/private func pauseLiveAndDownload\(/{p=1} /private f
 [ "$(code "$BLE" | grep -c 'endHistoryChunk(reason: "')" = "2" ] || fail "a strap buzz or its stop no longer ends a running chunk"
 code "$SB" | grep -c 'func fetchMinutesWithData(since: Date, until: Date) async -> Set<Int>?' >/dev/null || fail "a failed covered-minutes fetch reads as nothing covered"
 code "$BLE" | grep -c 'char.uuid != CBUUID(string: "2A37")' >/dev/null || fail "2A37 is subscribed again"
-echo "ok   static guard: pulse first, covered minutes before the pause, buzz ends the chunk, no 2A37"
+# Every full strap record is on disk before the ack that erases it on the strap
+HEND=$(code "$BLE" | awk '/case 2: \/\/ META_HISTORY_END/{p=1} /case 3: \/\/ META_HISTORY_COMPLETE/{p=0} p')
+[ "$(echo "$HEND" | grep -n 'persistRecords()' | head -1 | cut -d: -f1)" -lt "$(echo "$HEND" | grep -n 'historyAckPacket' | head -1 | cut -d: -f1)" ] || fail "full strap records are no longer saved before the ack"
+code "$BLE" | grep -c 'historyRecordBytes.append(packet.data)' >/dev/null || fail "full strap records are thrown away again"
+echo "ok   static guard: pulse first, covered minutes before the pause, buzz ends the chunk, no 2A37, records saved before the ack"
 
 OUT=$(mktemp -d)
 {
@@ -311,6 +315,26 @@ check("history request stays clear of the 3.4 s of start commands", stride(from:
 check("a stall ends after 20 s, 40 s before the first batch, and only a moved pointer keeps the backlog",
       HistoryTurn.stallSeconds(batches: 0) == 40 && HistoryTurn.stallSeconds(batches: 1) == 20
       && !HistoryTurn.keepsBacklogAfterStall(batches: 0) && !HistoryTurn.keepsBacklogAfterStall(batches: 1) && HistoryTurn.keepsBacklogAfterStall(batches: 2))
+check("strap record file: appends, heals a torn tail, stops at the cap, cuts requests on record borders", {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("records-\(UUID().uuidString).bin")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let rec: (UInt8) -> Data = { Data(repeating: $0, count: StrapRecordFile.recordSize) }
+    guard (try? StrapRecordFile.append(rec(1) + rec(2), to: url)) == true,
+          (try? StrapRecordFile.append(rec(3), to: url)) == true else { return false }
+    guard let h = try? FileHandle(forWritingTo: url) else { return false }
+    _ = try? h.seekToEnd()
+    try? h.write(contentsOf: Data(repeating: 9, count: 40))
+    try? h.close()
+    guard (try? StrapRecordFile.append(rec(4), to: url)) == true,
+          (try? StrapRecordFile.append(rec(5), to: url, cap: 400)) == false,
+          let all = try? Data(contentsOf: url), all == rec(1) + rec(2) + rec(3) + rec(4) else { return false }
+    let big = Data(repeating: 7, count: StrapRecordFile.recordSize * 7000 + 11)
+    let parts = StrapRecordFile.requests(big)
+    return parts.map { $0.count / StrapRecordFile.recordSize } == [3000, 3000, 1000]
+        && parts.allSatisfy { $0.count % StrapRecordFile.recordSize == 0 }
+        && StrapRecordFile.requests(Data()).isEmpty
+        && StrapRecordFile.isRecord(version: 24, count: 93) && !StrapRecordFile.isRecord(version: 25, count: 73)
+}())
 check("asleep live pulse gets 5 min between chunks, awake 12 s", HistoryTurn.liveSeconds(sleeping: true) == 300 && HistoryTurn.liveSeconds(sleeping: false) == 12)
 
 // 7. WhoopProtocol.parseExtendedBattery (real CMD 98 & Event 63 Harvard frames)

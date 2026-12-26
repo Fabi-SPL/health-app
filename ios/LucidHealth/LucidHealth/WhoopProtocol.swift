@@ -112,6 +112,39 @@ enum HistoryTurn {
     static func keepsBacklogAfterStall(batches: Int) -> Bool { batches > 1 }
 }
 
+/// The strap stores one 93-byte record every second: pulse, beats, motion, skin contact, temperature and light
+/// sensors. The app kept pulse and beats for minutes without live data; the ack then erased the rest for good.
+enum StrapRecordFile {
+    static let recordSize = 93
+    static let recordsPerRequest = 3000
+    /// About a week of seconds.
+    static let maxBytes = 60_000_000
+
+    static func isRecord(version: UInt8, count: Int) -> Bool { version == 24 && count == recordSize }
+
+    /// False when the file is full. A record cut in half by an app kill is removed first, so all later ones stay readable.
+    static func append(_ chunk: Data, to url: URL, cap: Int = StrapRecordFile.maxBytes) throws -> Bool {
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int) ?? 0
+        guard size + chunk.count <= cap else { return false }
+        guard size > 0 else {
+            try chunk.write(to: url, options: .atomic)
+            return true
+        }
+        let h = try FileHandle(forWritingTo: url)
+        defer { try? h.close() }
+        try h.truncate(atOffset: UInt64(size - size % recordSize))
+        try h.seekToEnd()
+        try h.write(contentsOf: chunk)
+        return true
+    }
+
+    static func requests(_ file: Data) -> [Data] {
+        let whole = Data(file.prefix(file.count - file.count % recordSize))
+        let step = recordSize * recordsPerRequest
+        return stride(from: 0, to: whole.count, by: step).map { whole.subdata(in: $0..<min($0 + step, whole.count)) }
+    }
+}
+
 enum StrapHapticGate {
     static func decide(
         reason: StrapHapticReason,

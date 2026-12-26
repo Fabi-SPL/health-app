@@ -346,6 +346,65 @@ class BLEManager: NSObject, ObservableObject {
             self.bleQueue.async { self.v25UploadInFlight = false }
         }
     }
+
+    private var recordOutboxURL: URL {
+        pendingHistoryURL.deletingLastPathComponent().appendingPathComponent("history_records_outbox.bin")
+    }
+
+    /// Writes the full strap records to disk. Runs on bleQueue before every ack; on an error they wait for the next one.
+    private func persistRecords() {
+        guard !historyRecordBytes.isEmpty else { return }
+        do {
+            if try !StrapRecordFile.append(historyRecordBytes, to: recordOutboxURL) {
+                supabase.pushDebugLog(key: "history_records_full", value: "dropped=\(historyRecordBytes.count / StrapRecordFile.recordSize)")
+            }
+            historyRecordBytes.removeAll(keepingCapacity: true)
+        } catch {
+            supabase.pushDebugLog(key: "history_records_error", value: error.localizedDescription)
+            if historyRecordBytes.count > 4_000_000 { historyRecordBytes.removeAll() }
+        }
+    }
+
+    /// A file is deleted only once the server has taken all of it; sending the same records twice is harmless.
+    private func uploadRecordOutbox() {
+        persistRecords()
+        guard !recordUploadInFlight else { return }
+        let fm = FileManager.default
+        let dir = recordOutboxURL.deletingLastPathComponent()
+        if fm.fileExists(atPath: recordOutboxURL.path) {
+            let aside = dir.appendingPathComponent("history_records_upload_\(Int(Date().timeIntervalSince1970 * 1000)).bin")
+            try? fm.moveItem(at: recordOutboxURL, to: aside)
+        }
+        var files = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("history_records_upload_") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if files.count > 300 {
+            for f in files.prefix(files.count - 300) { try? fm.removeItem(at: f) }
+            supabase.pushDebugLog(key: "history_records_full", value: "files=\(files.count) dropped_oldest=\(files.count - 300)")
+            files = Array(files.suffix(300))
+        }
+        guard !files.isEmpty else { return }
+        recordUploadInFlight = true
+        let pending = files
+        Task { [weak self] in
+            guard let self else { return }
+            var sent = 0, done = 0
+            var problem: String?
+            for f in pending {
+                guard let data = try? Data(contentsOf: f) else { break }
+                for part in StrapRecordFile.requests(data) {
+                    problem = await self.supabase.pushStrapRecords(part)
+                    if problem != nil { break }
+                    sent += part.count / StrapRecordFile.recordSize
+                }
+                guard problem == nil else { break }
+                try? FileManager.default.removeItem(at: f)
+                done += 1
+            }
+            self.supabase.pushDebugLog(key: "history_records_upload", value: "files=\(pending.count) done=\(done) records=\(sent) problem=\(problem ?? "none")")
+            self.bleQueue.async { self.recordUploadInFlight = false }
+        }
+    }
     var reSessionId: String = UUID().uuidString
     var debugPacketsThisSession: Int = 0
     let maxDebugPacketsPerSession: Int = 15000  // hard cap — prevents runaway volume
@@ -473,6 +532,8 @@ class BLEManager: NSObject, ObservableObject {
     private var historyRawV25: [String] = []
     private var historyV25ThisChunk = 0
     private var v25UploadInFlight = false
+    private var historyRecordBytes = Data()
+    private var recordUploadInFlight = false
 
     // Standard BLE Device Information Service (0x180A)
     private let deviceInfoServiceUUID = CBUUID(string: "180A")
@@ -2114,7 +2175,10 @@ class BLEManager: NSObject, ObservableObject {
         // while the upload async-runs in the background.
         bleQueue.async { self.startRealtimeStreaming() }
         finishHistoryWithDedup(trigger: trigger)
-        bleQueue.async { self.uploadV25Outbox() }
+        bleQueue.async {
+            self.uploadV25Outbox()
+            self.uploadRecordOutbox()
+        }
     }
 
     /// Shared finalizer for both auto-reconnect and manual-72h paths.
@@ -2376,6 +2440,9 @@ class BLEManager: NSObject, ObservableObject {
             captureV25(packet.data)
             return
         }
+        if StrapRecordFile.isRecord(version: packet.seq, count: packet.data.count) {
+            historyRecordBytes.append(packet.data)
+        }
 
         // Parse the record — we only need HR and RR values
         // Timestamps will be distributed evenly across the gap later
@@ -2444,6 +2511,7 @@ class BLEManager: NSObject, ObservableObject {
             // aborted instead (CMD 20, read-only), so nothing can be thrown away
             // that we never got.
             persistV25()
+            persistRecords()
             let deliveredThisBatch = historyBuffer.count - historyBatchStartTotal
             let packetsThisBatch = historyBatchKinds.values.reduce(0, +)
             let kinds = historyBatchKinds.sorted { $0.key < $1.key }.map { "t\($0.key):\($0.value)" }.joined(separator: ",")
