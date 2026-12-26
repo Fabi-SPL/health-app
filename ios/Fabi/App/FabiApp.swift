@@ -27,9 +27,9 @@ final class Phone: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     func application(_ a: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken t: Data) { Task { @MainActor in AppModel.shared.got(token: t) } }
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
-        // the heart on screen already shows that he tapped back
+        // the heart on screen already shows his taps
         let k = n.request.content.userInfo["k"] as? String
-        return k == "b" ? [] : [.banner, .sound]
+        return k == "b" || k == "h" ? [] : [.banner, .sound]
     }
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {
         let k = r.notification.request.content.userInfo["k"] as? String

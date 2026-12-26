@@ -7,7 +7,16 @@ struct Samples: Decodable {
     struct One: Decodable, Identifiable { var id: String; var name: String; var now: Now; var day: Day }
     var pings: Pings
     var days: [One]
-    static let all: Samples? = Bundle.main.url(forResource: "samples", withExtension: "json").flatMap { try? Data(contentsOf: $0) }.flatMap { try? Door.decoder.decode(Samples.self, from: $0) }
+    var drink: Drink
+    static let all: Samples? = {
+        guard let u = Bundle.main.url(forResource: "samples", withExtension: "json"), let d = try? Data(contentsOf: u), var s = try? Door.decoder.decode(Samples.self, from: d) else { return nil }
+        // the evening out gets its meter here: read 2 minutes ago, blown 18 minutes ago
+        if let i = s.days.firstIndex(where: { $0.id == "evening" }) {
+            s.drink.at = Date(timeIntervalSince1970: s.days[i].now.at - 120); s.drink.blewAt = Date(timeIntervalSince1970: s.days[i].now.at - 1080)
+            s.days[i].day.drink = s.drink
+        }
+        return s
+    }()
 }
 
 @MainActor @Observable
@@ -102,7 +111,10 @@ final class AppModel {
         if let n = note, d < n.until { return (n.text, false, false) }
         if sending { return ("On its way", false, false) }
         guard let s = now?.state else { return (wire == .loading ? "One moment" : "Tap his heart", false, true) }
-        if let h = Words.heart(heart(at: d), state: s, pulseShown: pulse(at: d) != nil, at: moment(d)) { return (h.text, h.back, false) }
+        let h = heart(at: d), said = Words.heart(h, state: s, pulseShown: pulse(at: d) != nil, at: moment(d))
+        // whichever came last. A heart still on its way goes first
+        if let x = now?.hello, let w = Words.hello(x, at: moment(d)), said == nil || (h?.state != "waiting" && x > h?.tappedBackAt ?? h?.deliveredAt ?? .distantPast) { return (w, true, false) }
+        if let said { return (said.text, said.back, false) }
         return ("Tap his heart", false, true)
     }
     // a small heart stays on the big one until his band is back or he is up
@@ -180,6 +192,10 @@ final class AppModel {
         misses = 0; wire = .fine
         if let h = n.heart, h.state == "tapped_back", let b = h.tappedBackAt, n.at - b.timeIntervalSince1970 < 120, UserDefaults.standard.double(forKey: "seenBack") != b.timeIntervalSince1970 {
             UserDefaults.standard.set(b.timeIntervalSince1970, forKey: "seenBack")
+            cameBack()
+        }
+        if let x = n.hello, n.at - x.timeIntervalSince1970 < 120, UserDefaults.standard.double(forKey: "seenHello") != x.timeIntervalSince1970 {
+            UserDefaults.standard.set(x.timeIntervalSince1970, forKey: "seenHello")
             cameBack()
         }
         now = n

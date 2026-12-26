@@ -54,6 +54,7 @@ struct Now: Decodable, Equatable {
     var seenAt: Date?
     var heart: Heart?
     var answer: String?        // only after a tap: waiting, too_soon
+    var hello: Date?           // he double tapped with no heart of hers waiting
 }
 
 struct PulseLine: Decodable, Equatable { var points: [Dot]; var avg: Double; var high: Dot; var low: Dot }
@@ -79,6 +80,19 @@ struct Tonight: Decodable, Equatable { var bedBy: Date?; var sleepMin: Double?; 
 struct Strain: Decodable, Equatable { var score: Double; var physical: Double?; var stress: Double?; var autonomic: Double? }
 struct WeekDay: Decodable, Equatable { var day: String; var asleepMin: Double?; var from: Date?; var to: Date?; var strain: Double? }
 
+// Only on an evening he has said it himself. The words come from the server, the app only places them.
+struct Drink: Decodable, Equatable {
+    var look: String?          // levels, number
+    var stage: Int?
+    var score: Double?
+    var label: String?
+    var words: String?
+    var trend: String?         // rising, steady, falling
+    var at: Date?
+    var blew: Double?          // per mille from his breath tester
+    var blewAt: Date?
+}
+
 struct Day: Decodable, Equatable {
     var state: String          // on
     var hisTz: String?
@@ -94,11 +108,13 @@ struct Day: Decodable, Equatable {
     var energyDay: [Dot]?
     var strain: Strain?
     var week: [WeekDay]?
+    var drink: Drink?
 }
 
 struct Pings: Decodable, Equatable {
     var asleep: Bool
     var back: Bool
+    var hello: Bool?           // nil: the server does not send this one
     var rough: Bool
     var roughUnderMin: Int
     var roughAt: String?       // HH:mm on her clock, nil: when he gets up
@@ -196,7 +212,7 @@ struct Door {
     static func day(_ key: String) async throws -> Day { try await call("GET", "day", key: key) }
     static func pings(_ key: String, change: [String: Any]? = nil) async throws -> Pings { try await call(change == nil ? "GET" : "POST", "settings", key: key, body: change) }
     static func touch(_ key: String, _ kind: Buzz) async throws -> Now { try await call("POST", "touch", key: key, body: ["kind": kind.rawValue]) }
-    static func device(_ key: String, token: String, env: String) async throws { let _: Fine = try await call("POST", "device", key: key, body: ["token": token, "env": env]) }
+    static func device(_ key: String, token: String, env: String) async throws { let _: Fine = try await call("POST", "device", key: key, body: ["token": token, "env": env, "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""]) }
     static func signOut(_ key: String) async throws { let _: Fine = try await call("POST", "sign-out", key: key) }
 }
 

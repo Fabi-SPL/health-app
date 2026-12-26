@@ -13,7 +13,7 @@ final class NotificationService: UNNotificationServiceExtension {
         write(Words.ping(kind, nil), c)
         give = h; plain = c
         work = Task { [weak self] in
-            if kind != "b", let key = KeyBox.read(), let day = try? await Door.day(key) { self?.write(Words.ping(kind, day), c) }
+            if kind != "b", kind != "h", let key = KeyBox.read(), let day = try? await Door.day(key) { self?.write(Words.ping(kind, day), c) }
             WidgetCenter.shared.reloadAllTimelines()
             self?.finish()
         }
