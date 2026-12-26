@@ -473,35 +473,35 @@ check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link 
 check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200, open: true) == "late_tap" && tick(age: -60) == "late_tap")
 check("tick: 11 s behind is old, a strap clock 3 s off either way still buzzes", tick(age: 11) == "late_tap" && tick(age: 3) == nil && tick(age: -3) == nil)
 check("tick: at most once in 3 s, off means off", tick(since: 0.5) == "too_soon" && tick(since: 2.9) == "too_soon" && tick(preset: nil) == "off" && tick(preset: 7) == "off")
-let tapDuringTick = hexData("001c4b2a6b70100000")
+let tapDuringTick = hexData("001cbba06570100000")
 check("a shake from the tick itself is no second tap, and an alarm tap goes through even then",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(1), rawData: tapDuringTick, now: t0) == .dropIgnoredTap(reason: "tick_motor_active") &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, tickQuietUntil: t0.addingTimeInterval(1), lastTapUnix: 0x6b2a4b1c, rawData: tapDuringTick, now: t0) == .silenceRingingAlarm &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(-0.1), rawData: tapDuringTick, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, tickQuietUntil: t0.addingTimeInterval(1), lastTapUnix: 0x65a0bb1c, rawData: tapDuringTick, now: t0) == .silenceRingingAlarm &&
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(-0.1), rawData: tapDuringTick, now: t0) == .emitRawOnly(strapUnix: 0x65a0bb1c))
 
-let tapNow = Date(timeIntervalSince1970: Double(0x6b2a4b1c) + 0.5)
+let tapNow = Date(timeIntervalSince1970: Double(0x65a0bb1c) + 0.5)
 func route(download: Bool = false, ringing: Bool = false, quietUntil: Date? = nil, last: UInt32? = nil, raw: Data = tapDuringTick, now: Date = tapNow) -> DoubleTapAction {
     DoubleTapRouter.route(isDownloadingHistory: download, isAlarmRinging: ringing, tickQuietUntil: quietUntil, lastTapUnix: last, rawData: raw, now: now)
 }
 let tickEnd = tapNow.addingTimeInterval(-1.4)
 check("a tap 1.4 s after the end of a tick is ignored, one after 1.6 s counts",
       route(quietUntil: tickEnd.addingTimeInterval(TapTick.afterEndSec)) == .dropIgnoredTap(reason: "tick_motor_active") &&
-      route(quietUntil: tickEnd.addingTimeInterval(-0.2 + TapTick.afterEndSec)) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+      route(quietUntil: tickEnd.addingTimeInterval(-0.2 + TapTick.afterEndSec)) == .emitRawOnly(strapUnix: 0x65a0bb1c))
 check("a lost end event never locks taps out for long: 2.6 s after a tick, 5 s when the strap ran too many loops",
       TapTick.quietSec >= PartnerTouchKind.loopSlotSec + TapTick.afterEndSec && TapTick.quietSec <= 3 &&
       TapTick.quietIfLongSec >= 3 + TapTick.afterEndSec && TapTick.quietIfLongSec <= 5)
 check("the same tap handed over twice counts once, the next one counts again",
-      route(last: 0x6b2a4b1c) == .dropIgnoredTap(reason: "same_tap") && route(last: 0x6b2a4b1b) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+      route(last: 0x65a0bb1c) == .dropIgnoredTap(reason: "same_tap") && route(last: 0x65a0bb1b) == .emitRawOnly(strapUnix: 0x65a0bb1c))
 check("during a download a tap from this moment counts, one from hours ago and one without a clock do not",
-      route(download: true) == .emitRawOnly(strapUnix: 0x6b2a4b1c) && route(download: true, now: tapNow.addingTimeInterval(9)) == .dropHistoryReplay &&
+      route(download: true) == .emitRawOnly(strapUnix: 0x65a0bb1c) && route(download: true, now: tapNow.addingTimeInterval(9)) == .dropHistoryReplay &&
       route(download: true, now: tapNow.addingTimeInterval(7200)) == .dropHistoryReplay && route(download: true, raw: hexData("001200000070100000")) == .dropHistoryReplay && route(download: true, raw: Data([0])) == .dropHistoryReplay)
 check("a tap stops a ringing alarm in every state, only an old one from a download does not",
       route(ringing: true) == .silenceRingingAlarm && route(download: true, ringing: true) == .silenceRingingAlarm &&
-      route(ringing: true, quietUntil: tapNow.addingTimeInterval(2), last: 0x6b2a4b1c) == .silenceRingingAlarm && route(download: true, ringing: true, now: tapNow.addingTimeInterval(7200)) == .dropHistoryReplay)
+      route(ringing: true, quietUntil: tapNow.addingTimeInterval(2), last: 0x65a0bb1c) == .silenceRingingAlarm && route(download: true, ringing: true, now: tapNow.addingTimeInterval(7200)) == .dropHistoryReplay)
 
-// The strap's own answer, real bytes: started with 15 loops, ran out after 11.34 s
-let firedRaw = hexData("00dfde2f6b90330400000f0000"), endedRaw = hexData("00eade2f6b185f040001000000")
-let firedAt = Date(timeIntervalSince1970: Double(0x6b2fdedf) + 0.4)
+// The strap's own answer, real layout and length, invented time: started with 15 loops, ran out after 11.34 s
+let firedRaw = hexData("0010bca06590330400000f0000"), endedRaw = hexData("001bbca065185f040001000000")
+let firedAt = Date(timeIntervalSince1970: Double(0x65a0bc10) + 0.4)
 check("strap answer: 15 loops where one was asked for is caught at the start and measured at the end", {
     var w = LoopBuzzWatch()
     let id = w.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt)
@@ -527,7 +527,7 @@ check("buzz row: a repeated event keeps the time of the buzz, a strap clock that
 check("strap answer: one loop as asked is fine, and a buzz of 0.76 s is no reason to switch off", {
     var w = LoopBuzzWatch()
     w.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: firedAt)
-    guard w.fired(hexData("00dfde2f6b9033040000010000")) == nil, let l = w.ended(hexData("00e0de2f6bd714040001000000")) else { return false }
+    guard w.fired(hexData("0010bca0659033040000010000")) == nil, let l = w.ended(hexData("0011bca065d714040001000000")) else { return false }
     return abs(l.seconds - 0.76) < 0.01 && l.seconds < TapTick.tooLongSec
 }())
 check("strap answer: the stop net of a first half never cuts the second half, and an alarm disarms it", {
@@ -624,16 +624,16 @@ check("stopHapticsBurstPackets sends 3x CMD 122 and zero CMD 79 runHaptics packe
       parsedStops.count == 3 &&
       parsedStops.allSatisfy { $0.cmd == WhoopCommand.stopHaptics.rawValue && $0.cmd != WhoopCommand.runHapticsPattern.rawValue })
 
-let rawTapBytes = hexData("001c4b2a6b70100000")
+let rawTapBytes = hexData("001cbba06570100000")
 check("double tap during history sync is dropped so flash backfill never replays late",
       DoubleTapRouter.route(isDownloadingHistory: true, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .dropHistoryReplay)
 check("double tap during active ringing alarm silences alarm without emitting or buzzing",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, rawData: rawTapBytes, now: t0) == .silenceRingingAlarm)
 check("post-alarm bounce within 10s of silencing Smart Nap or wake alarm is dropped (cannot match <30m pre-nap heart)",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-3.5), rawData: rawTapBytes, now: t0) == .dropIgnoredTap(reason: "post_alarm_bounce") &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-12.0), rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, lastAlarmSilenceAt: t0.addingTimeInterval(-12.0), rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x65a0bb1c))
 check("live double tap emits raw event with exact strap timestamp only",
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x6b2a4b1c))
+      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: rawTapBytes, now: t0) == .emitRawOnly(strapUnix: 0x65a0bb1c))
 
 check("ImAwakeSuppressionGate allows smart alarm when no morning tap occurred",
       !ImAwakeSuppressionGate.shouldSuppressSmartWake(now: t0, lastImAwakeAt: nil, lastSmartWakeArmedAt: nil))
