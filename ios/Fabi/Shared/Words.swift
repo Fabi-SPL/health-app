@@ -60,6 +60,7 @@ enum Words {
         case .asleep: return "Let him sleep."
         case .awake:
             guard let day, day.state == "on" else { return "Getting his day." }
+            if let x = day.drink, let s = drunk(x, at: Date(timeIntervalSince1970: now.at)) { return s }
             if short(day.night) || (day.recovery?.score ?? 100) < 34 { return "Go easy on him today." }
             guard let e = day.energy else { return "He's up." }
             return e >= 60 ? "Good day for plans." : e >= 40 ? "Still has some left." : "Running low by now."
@@ -102,6 +103,30 @@ enum Words {
         }
     }
 
+    // Two taps of his out of nowhere. After two hours the idle line is back.
+    static func hello(_ d: Date?, at t: Date) -> String? {
+        guard let d else { return nil }
+        let min = Int(t.timeIntervalSince(d) / 60)
+        return min >= 120 ? nil : min >= 60 ? "He thought of you 1 h ago" : min >= 1 ? "He thought of you \(min) min ago" : "He thought of you just now"
+    }
+
+    // The drunk meter. A reading older than 20 minutes is no reading, only its time is left.
+    struct Drunk: Equatable { var title: String; var line: String; var more: [String]; var trend: String?; var full: Double? }
+    private static func fresh(_ x: Drink, at t: Date) -> Double? { x.at.flatMap { t.timeIntervalSince($0) <= 1200 ? x.score.map { min(100, max(0, $0)) } : nil } }
+    static func drink(_ x: Drink, at t: Date, us: Bool = Locale.current.measurementSystem == .us) -> Drunk {
+        // the tester says per mille, her country counts in percent
+        let blew = x.blew.flatMap { v in x.blewAt.map { "Blew \(us ? String(format: "%.2f%%", v / 10) : String(format: "%.1f ‰", v)) at \(clock($0))" } }
+        guard let v = fresh(x, at: t) else { return Drunk(title: "No reading right now", line: x.at.map { "Last one at \(clock($0)) his time" } ?? "It comes back by itself", more: [blew].compactMap { $0 }, trend: nil, full: nil) }
+        let number = x.look == "number"
+        return Drunk(title: number ? "\(Int(v.rounded())) of 100" : x.label ?? "\(Int(v.rounded())) of 100", line: number ? "The higher, the more drunk." : x.words ?? "The higher, the more drunk.",
+                     more: ["Read at \(clock(x.at!)) his time"] + [blew].compactMap { $0 }, trend: ["rising": "going up", "steady": "steady", "falling": "going down"][x.trend ?? ""], full: v / 100)
+    }
+    private static func drunk(_ x: Drink, at t: Date) -> String? {
+        guard let v = fresh(x, at: t) else { return nil }
+        if x.look == "number" || x.label == nil { return "Drunk meter at \(Int(v.rounded()))." }
+        return x.stage == 0 ? "Drinks tonight." : "\(x.label!) tonight."
+    }
+
     static func usual(_ v: Double, _ r: [Double]?) -> String? {
         guard let r, r.count == 2 else { return nil }
         return v < r[0].rounded() ? "Below usual" : v > r[1].rounded() ? "Above usual" : "As usual"
@@ -124,6 +149,7 @@ enum Words {
             if let m = day?.night?.asleepMin { return ("Fabi slept \(dur(m))", "Go easy on him today") }
             return ("Fabi had a rough night", "Go easy on him today")
         case "b": return ("Fabi tapped back", "Two taps on his band")
+        case "h": return ("Fabi thought of you", "Two taps on his band")
         default: return ("Fabi", "Open to see how he is")
         }
     }

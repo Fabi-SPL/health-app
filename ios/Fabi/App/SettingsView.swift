@@ -45,13 +45,17 @@ struct SettingsView: View {
         }.buttonStyle(.plain).padding(.bottom, 12)
     }
 
-    // ---------- the three pings
+    // ---------- the pings
     private func pings(_ p: Pings) -> some View {
         VStack(spacing: 12) {
             VStack(spacing: 0) {
                 flip("He falls asleep", nil, p.asleep, "ping-asleep") { on in m.change(["asleep": on]) { $0.asleep = on } }.frame(height: 56)
                 line.frame(height: 1)
                 flip("He tapped back", nil, p.back, "ping-back") { on in m.change(["back": on]) { $0.back = on } }.frame(height: 56)
+                if let on = p.hello {
+                    line.frame(height: 1)
+                    flip("He thinks of you", "Two taps on his band, out of nowhere", on, "ping-hello") { on in m.change(["hello": on]) { $0.hello = on } }.frame(height: 66)
+                }
             }.padding(.horizontal, 16).background(box, in: .rect(cornerRadius: 20))
             VStack(alignment: .leading, spacing: 0) {
                 flip("He had a rough night", p.rough ? "Under \(Words.hours(p.roughUnderMin)), \(p.roughAt.map { "at \($0)" } ?? "when he gets up")" : nil, p.rough, "ping-rough") { on in m.change(["rough": on]) { $0.rough = on } }.frame(height: 66)
@@ -110,8 +114,9 @@ struct SettingsView: View {
             Text(p.roughAt ?? "08:53").type(52, .semibold).tracking(-1).frame(height: 56).padding(.bottom, 3)
             if p.rough { ping("Fabi slept \(Words.dur(sleep))", "Go easy on him today", "now") }
             if p.back { ping("Fabi tapped back", "Two taps on his band", "12m ago") }
+            if p.hello == true { ping("Fabi thought of you", "Two taps on his band", "2h ago") }
             if p.asleep { ping("Fabi is asleep", "Since 02:57 his time", "7h ago") }
-            if !p.rough, !p.back, !p.asleep { Text("No pings").type(15, .regular, Color(0xE4DEE8)).frame(height: 40) }
+            if !p.rough, !p.back, !p.asleep, p.hello != true { Text("No pings").type(15, .regular, Color(0xE4DEE8)).frame(height: 40) }
         }.padding(.init(top: 16, leading: 10, bottom: 14, trailing: 10)).frame(maxWidth: .infinity).background(sky, in: .rect(cornerRadius: 28)).accessibilityElement(children: .ignore).accessibilityLabel("Example of the pings on your lock screen")
     }
     private func ping(_ a: String, _ b: String, _ when: String) -> some View {

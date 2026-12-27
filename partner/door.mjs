@@ -42,7 +42,7 @@ export const createDoor = ({ db = DOOR_DB, apikey = DOOR_APIKEY, jwt = DOOR_JWT,
     const end = (s, body, type = 'application/json') => {
       if (res.headersSent) return
       const html = type.startsWith('text/html'), out = typeof body === 'string' ? body : JSON.stringify(body)
-      res.writeHead(s, { 'content-type': type, 'content-length': Buffer.byteLength(out), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex', 'strict-transport-security': 'max-age=31536000',
+      res.writeHead(s, { 'content-type': type, 'content-length': Buffer.byteLength(out), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex',
         ...(html ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + invite.scriptHash + "'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" } : {}) })
       res.end(req.method === 'HEAD' ? undefined : out)
       if (s !== 200 || ROUTES[req.method + ' ' + url] !== 'now') log(`${req.method} ${ROUTES[req.method + ' ' + url] ? url : html ? url : '(other)'} ${s} ${Date.now() - t0}ms`)

@@ -23,6 +23,7 @@ struct NowView: View {
             }
             if m.now != nil, let day = m.day, day.state == "on" {
                 VStack(alignment: .leading, spacing: 36) {
+                    drunk(day)
                     pulse(day)
                     recovery(day)
                     tonight(day)
@@ -109,6 +110,28 @@ struct NowView: View {
         }.buttonStyle(.plain).accessibilityElement(children: .ignore).accessibilityLabel("\(name), \(text ?? "no number"), \(word)").accessibilityIdentifier("ring-\(name)")
     }
 
+    // ---------- drunk meter, only on an evening he said it himself
+    @ViewBuilder private func drunk(_ day: Day) -> some View {
+        if let x = day.drink, day.asleep != true, m.state != .asleep {
+            TimelineView(.periodic(from: .now, by: 30)) { tl in
+                let d = Words.drink(x, at: m.moment(tl.date))
+                VStack(alignment: .leading, spacing: 0) {
+                    Head("Drunk meter", d.trend, sub)
+                    HStack(spacing: 18) {
+                        Glass(full: d.full).frame(width: 74, height: 96)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(d.title).type(d.full == nil ? 19 : 27, .bold).tracking(-0.4).fixedSize(horizontal: false, vertical: true)
+                            Text(d.line).type(16, .regular, Look.soft).fixedSize(horizontal: false, vertical: true)
+                            VStack(alignment: .leading, spacing: 1) { ForEach(d.more, id: \.self) { Text($0).type(14, .regular, sub).row(18) } }.padding(.top, 5)
+                        }
+                        Spacer(minLength: 0)
+                    }.padding(.init(top: 15, leading: 18, bottom: 15, trailing: 12)).background(Look.card, in: .rect(cornerRadius: 18)).padding(.top, 12)
+                    Text("A rough guess from his pulse. It says nothing about driving.").type(14, .regular, sub).fixedSize(horizontal: false, vertical: true).padding(.top, 9)
+                }.accessibilityElement(children: .combine).accessibilityIdentifier("drunk")
+            }
+        }
+    }
+
     // ---------- pulse
     @ViewBuilder private func pulse(_ day: Day) -> some View {
         let night = day.asleep == true
@@ -180,6 +203,37 @@ struct Head: View {
             Spacer(minLength: 8)
             if let value { Text(value).type(big ? 20 : 17, big ? .bold : .semibold, sub) }
         }.row(25)
+    }
+}
+
+// A glass that is as full as he is. Empty and dashed: no reading
+struct Glass: View {
+    let full: Double?
+    var body: some View {
+        Canvas { c, s in
+            let k = min(s.width / 74, s.height / 96), line = Color(0xF3DFD6)
+            func p(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: x * k, y: y * k) }
+            // the mug: a little wider at the top, round at the foot
+            var cup = Path()
+            cup.move(to: p(5, 5)); cup.addLine(to: p(9, 84))
+            cup.addQuadCurve(to: p(16, 91), control: p(9.4, 91)); cup.addLine(to: p(44, 91)); cup.addQuadCurve(to: p(51, 84), control: p(50.6, 91))
+            cup.addLine(to: p(55, 5)); cup.closeSubpath()
+            var ear = Path()
+            ear.move(to: p(54, 24)); ear.addCurve(to: p(52, 66), control1: p(76, 22), control2: p(75, 66))
+            let ink = StrokeStyle(lineWidth: 4 * k, lineCap: .round, lineJoin: .round, dash: full == nil ? [1, 8 * k] : [])
+            c.stroke(ear, with: .color(line.opacity(full == nil ? 0.5 : 1)), style: ink)
+            if let full {
+                // never quite empty, he is drinking, and never over the rim
+                let top = 89 - 74 * max(0.05, min(1, full))
+                c.drawLayer { l in
+                    l.clip(to: cup)
+                    l.fill(Path(CGRect(x: 0, y: top * k, width: 60 * k, height: (96 - top) * k)), with: .color(Look.yellow))
+                    if full > 0.08 { l.fill(Path(CGRect(x: 0, y: (top - 1) * k, width: 60 * k, height: 8 * k)), with: .color(Color(0xFFF6E6))) }
+                    for (x, y) in [(20.0, 80.0), (38, 72), (26, 60), (41, 50), (19, 42), (33, 32)] where y > top + 14 { l.fill(Path(ellipseIn: CGRect(x: (x - 1.8) * k, y: (y - 1.8) * k, width: 3.6 * k, height: 3.6 * k)), with: .color(.white.opacity(0.55))) }
+                }
+            }
+            c.stroke(cup, with: .color(line.opacity(full == nil ? 0.5 : 1)), style: ink)
+        }.accessibilityHidden(true)
     }
 }
 

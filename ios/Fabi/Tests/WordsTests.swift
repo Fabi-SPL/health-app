@@ -65,7 +65,7 @@ final class WordsTests: XCTestCase {
 
     func testSamples() throws {
         let s = try XCTUnwrap(Samples.all)
-        XCTAssertEqual(s.days.map(\.id), ["good", "short", "night", "off"])
+        XCTAssertEqual(s.days.map(\.id), ["good", "short", "night", "off", "evening"])
         XCTAssertEqual(s.pings.roughUnderMin, 390)
         for d in s.days {
             let n = try XCTUnwrap(d.day.night ?? d.day.live)
@@ -79,6 +79,46 @@ final class WordsTests: XCTestCase {
         XCTAssertEqual(Words.sleep(good.day.night), "Slept well"); XCTAssertEqual(Words.sleep(short.day.night), "Short night")
         XCTAssertEqual(Words.one(good.now, good.day), "Good day for plans."); XCTAssertEqual(Words.one(short.now, short.day), "Go easy on him today."); XCTAssertEqual(Words.one(night.now, night.day), "Let him sleep.")
         XCTAssertEqual(Words.ping("r", short.day).title, "Fabi slept 5h 12m"); XCTAssertEqual(Words.ping("a", night.day).body, "Since 00:41 his time"); XCTAssertEqual(Words.ping("b", nil).title, "Fabi tapped back")
+    }
+
+    // Two taps of his out of nowhere
+    func testHello() throws {
+        let s = at("2026-01-10T12:00:00Z")
+        XCTAssertNil(Words.hello(nil, at: s))
+        XCTAssertEqual(Words.hello(s, at: s + 20), "He thought of you just now"); XCTAssertEqual(Words.hello(s, at: s + 725), "He thought of you 12 min ago")
+        XCTAssertEqual(Words.hello(s, at: s + 4000), "He thought of you 1 h ago"); XCTAssertNil(Words.hello(s, at: s + 7201))
+        XCTAssertEqual(Words.ping("h", nil).title, "Fabi thought of you")
+        let n = try Door.decoder.decode(Now.self, from: Data(#"{"at":1.5,"state":"awake","hello":"2026-01-10T12:00:00.123456+00:00"}"#.utf8))
+        XCTAssertEqual(try XCTUnwrap(n.hello).timeIntervalSince(s), 0.123, accuracy: 0.01)
+    }
+
+    // The meter: his word, a reading that is still fresh, and no word that would let anybody drive
+    func testDrunkMeter() throws {
+        let e = try XCTUnwrap(Samples.all?.days.last), x = try XCTUnwrap(e.day.drink), t = Date(timeIntervalSince1970: e.now.at)
+        let d = Words.drink(x, at: t, us: false)
+        XCTAssertEqual(d, Words.Drunk(title: "Tipsy", line: "Talks more than usual.", more: ["Read at 21:28 his time", "Blew 0.5 ‰ at 21:12"], trend: "going up", full: 0.52))
+        XCTAssertEqual(Words.drink(x, at: t, us: true).more.last, "Blew 0.05% at 21:12")
+        XCTAssertEqual(Words.one(e.now, e.day), "Tipsy tonight.")
+        var n = x; n.look = "number"
+        XCTAssertEqual(Words.drink(n, at: t, us: false).title, "52 of 100")
+        var day = e.day; day.drink = n; XCTAssertEqual(Words.one(e.now, day), "Drunk meter at 52.")
+        // 21 minutes later the reading is gone, only its time is left
+        let old = Words.drink(x, at: t + 1260, us: false)
+        XCTAssertEqual(old.title, "No reading right now"); XCTAssertEqual(old.line, "Last one at 21:28 his time"); XCTAssertNil(old.full); XCTAssertNil(old.trend)
+        var late = e.now; late.at += 1260; XCTAssertNotEqual(Words.one(late, e.day), "Tipsy tonight.")
+        // what the server sends when it has no number, and an evening without any drinks
+        let bare = try Door.decoder.decode(Drink.self, from: Data(#"{"look":"levels","at":"2026-01-10T20:10:00+00:00"}"#.utf8))
+        XCTAssertEqual(Words.drink(bare, at: at("2026-01-10T20:12:00Z"), us: false).title, "No reading right now")
+        var none = x; none.stage = 0; none.score = 4; none.label = "Hardly any"; day.drink = none
+        XCTAssertEqual(Words.one(e.now, day), "Drinks tonight.")
+        for d in Samples.all!.days.dropLast() { XCTAssertNil(d.day.drink, d.id) }
+    }
+    @MainActor func testGlassPictures() throws {
+        let r = ImageRenderer(content: HStack(spacing: 18) { ForEach([nil, 0, 0.12, 0.3, 0.52, 0.78, 1] as [Double?], id: \.self) { Glass(full: $0).frame(width: 74, height: 96) } }.padding(20).background(Look.card)); r.scale = 2
+        let png = try XCTUnwrap(r.uiImage?.pngData())
+        try? FileManager.default.createDirectory(atPath: "/tmp/shots", withIntermediateDirectories: true)
+        try? png.write(to: URL(fileURLWithPath: "/tmp/shots/glass.png"))
+        XCTAssertGreaterThan(png.count, 5000)
     }
 
     // The server may leave out anything it has no number for

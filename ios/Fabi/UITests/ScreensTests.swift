@@ -61,7 +61,7 @@ final class ScreensTests: XCTestCase {
 
     // ---------- the sample days, every tab, top and bottom
     func testSampleDays() {
-        for d in ["good", "short", "night", "off"] {
+        for d in ["good", "short", "night", "off", "evening"] {
             for t in ["now", "sleep", "day"] {
                 for s in t == "now" ? ["", "mid", "end"] : ["", "end"] {
                     launch(s.isEmpty ? ["sample": d, "tab": t] : ["sample": d, "tab": t, "scroll": s])
@@ -110,6 +110,7 @@ final class ScreensTests: XCTestCase {
         XCTAssertTrue(soon.exists, "a second tap right after is held back")
         app.buttons["settings"].firstMatch.tap()
         XCTAssertTrue(app.switches["ping-rough"].waitForExistence(timeout: 45))
+        let hello = app.switches["ping-hello"]; XCTAssertTrue(hello.exists, "the ping for two taps out of nowhere has its own switch")
         app.buttons["seg-420"].tap(); app.buttons["seg-0"].tap(); Thread.sleep(forTimeInterval: 1.5); shot("live-settings")
         app.buttons["done"].tap()
         // what she set is on the server: a new start of the app still shows it, without a new link
@@ -154,5 +155,14 @@ final class ScreensTests: XCTestCase {
     func testBandOff() { signIn("GONE000001"); reads("line", "Last seen"); app.buttons["heart"].tap(); reads("felt", "He gets it when he's back"); shot("gone") }
     // his band lost his phone six minutes ago: awake, the last pulse with its age, and her tap waits for the band
     func testDropout() { signIn("DROPPED001"); reads("line", "Awake, last pulse 6 min ago"); reads("ring-Energy", "Energy"); shot("dropout"); app.buttons["heart"].tap(); reads("felt", "Waiting for his band", 80); shot("dropout-tap") }
+    // two taps of his with no heart of hers waiting
+    func testHello() { signIn("HELLO00001"); reads("line", "Up since"); reads("felt", "He thought of you", 60); shot("hello") }
+    // an evening he said he is drinking: levels, a plain number, and no reading
+    func testDrunkMeter() {
+        signIn("EVENING001"); reads("drunk", "Tipsy"); reads("drunk", "nothing about driving"); shot("evening-top"); app.swipeUp(); Thread.sleep(forTimeInterval: 1); shot("evening-meter")
+        signIn("NUMBER0001"); reads("drunk", "52 of 100"); app.swipeUp(); Thread.sleep(forTimeInterval: 1); shot("evening-number")
+        signIn("NOREADING1"); reads("drunk", "No reading right now"); app.swipeUp(); Thread.sleep(forTimeInterval: 1); shot("evening-none")
+        signIn("GOODDAY001"); reads("ring-Sleep", "7:29"); XCTAssertFalse(app.descendants(matching: .any)["drunk"].exists, "no meter on any other day")
+    }
     func testPulseComingBack() { signIn("COMING0001"); reads("felt", "His pulse is coming back"); shot("coming-back") }
 }
