@@ -1133,5 +1133,78 @@ end $$;
 
 revoke execute on all functions in schema partner_app from public, anon, authenticated, service_role;
 
+-- Part twelve: two gaps that count since a double tap with no heart waiting goes to her.
+-- The band repeats old buzzes after a dropout, so a buzz is judged by the band's own time. And his answer can be saved before her heart is marked as delivered: it is found then.
+create function partner_app.strap_at(p_raw text, p_else timestamptz) returns timestamptz language sql immutable set search_path = '' as $$
+  select case when p_raw ~ '^[0-9a-f]{10,}$' then to_timestamp(('x' || substr(p_raw, 9, 2) || substr(p_raw, 7, 2) || substr(p_raw, 5, 2) || substr(p_raw, 3, 2))::bit(32)::bigint) else p_else end
+$$;
+
+create or replace function partner_app.on_double_tap() returns trigger language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; t partner_app.touches; unix bigint; tapped timestamptz;
+begin
+  select * into l from partner_app.link where owner = new.user_id for update;
+  if not found or (new.event_data->>'is_worn')::boolean is not true then return new; end if;
+  unix := (new.event_data->>'strap_unix')::bigint; tapped := to_timestamp(unix);
+  if tapped is null or tapped > now() + interval '1 minute' or tapped < now() - interval '1 hour'
+     or exists (select 1 from partner_app.touches where tap_unix = unix) or exists (select 1 from partner_app.hellos where tap_unix = unix) then return new; end if;
+  select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  if t.answered_at is null and t.delivered_at is not null and tapped between t.delivered_at - interval '5 seconds' and t.delivered_at + interval '30 minutes' then
+    update partner_app.touches set answered_at = least(tapped, now()), tap_unix = unix where id = t.id;
+    if l.ping_back and tapped > now() - interval '2 minutes'
+       and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'back' and created_at > now() - interval '1 minute')
+    then insert into partner_app.pings (partner, kind) values (l.partner, 'back'); end if;
+    return new;
+  end if;
+  if tapped < now() - interval '2 minutes' or t.answered_at > tapped - interval '1 minute'
+     or exists (select 1 from partner_app.hellos h where h.partner = l.partner and h.at > tapped - interval '1 minute')
+     or exists (select 1 from public.whoop_events e where e.user_id = l.owner and e.event_type = 'haptic_fired' and e.recorded_at > tapped - interval '16 seconds' and partner_app.strap_at(e.raw_bytes, e.recorded_at) between tapped - interval '15 seconds' and tapped - interval '1 second')
+     or exists (select 1 from public.smart_wake_sessions s where s.user_id = l.owner and s.armed_at > now() - interval '1 day' and s.fired_at > tapped - interval '10 minutes')
+     or exists (select 1 from public.workout_sessions w where w.user_id = l.owner and w.ended_at is null and w.started_at > now() - interval '4 hours')
+     or (select percentile_cont(0.5) within group (order by r.heart_rate) from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '2 minutes' and r.heart_rate between 30 and 220) >= 130
+     or (partner_app.sleep_now(l.owner)).surely_awake is not true then return new; end if;
+  if l.hello_to = 'nobody' then return new; end if;
+  if l.hello_to = 'him' then
+    if not exists (select 1 from public.nudges n where n.user_id = l.owner and n.metadata->>'kind' = 'partner_tap' and n.created_at > now() - interval '1 minute') then
+      insert into public.nudges (user_id, title, message, deliver_at, priority, channels, status, source, metadata)
+        values (l.owner, 'Double tap picked up', 'No heart of hers was waiting, so it stayed with you.', now(), 'visual', array['push'], 'pending', 'health', jsonb_build_object('kind', 'partner_tap', 'no_tablet', 'true'));
+    end if;
+    return new;
+  end if;
+  insert into partner_app.hellos (tap_unix, partner, at) values (unix, l.partner, least(tapped, now()));
+  if l.ping_hello and exists (select 1 from partner_app.devices d where d.partner = l.partner and d.build >= 7)
+     and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'hello' and created_at > now() - interval '10 minutes')
+  then insert into partner_app.pings (partner, kind) values (l.partner, 'hello'); end if;
+  return new;
+exception when others then
+  raise warning 'partner tap back: %', sqlerrm; return new;
+end $$;
+
+create or replace function public.partner_touch_delivered(p_id uuid) returns boolean language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; t partner_app.touches; unix bigint;
+begin
+  select k.* into l from partner_app.link k join partner_app.touches x on x.partner = k.partner where x.id = p_id and k.owner = auth.uid() for update of k;
+  if not found then return false; end if;
+  update partner_app.touches set delivered_at = now() where id = p_id and delivered_at is null returning * into t;
+  if not found then return false; end if;
+  begin
+    select (e.event_data->>'strap_unix')::bigint into unix from public.whoop_events e
+      where e.user_id = l.owner and e.event_type = 'double_tap' and e.recorded_at > greatest(t.sent_at, now() - interval '1 minute') and (e.event_data->>'is_worn')::boolean
+        and not exists (select 1 from partner_app.touches x where x.tap_unix = (e.event_data->>'strap_unix')::bigint)
+        and exists (select 1 from public.whoop_events b where b.user_id = l.owner and b.event_type = 'haptic_fired' and b.recorded_at > t.sent_at - interval '1 second'
+          and partner_app.strap_at(b.raw_bytes, b.recorded_at) between t.sent_at - interval '1 second' and to_timestamp((e.event_data->>'strap_unix')::bigint))
+      order by e.recorded_at limit 1;
+    if unix is not null and not exists (select 1 from partner_app.touches x where x.partner = l.partner and x.sent_at > t.sent_at) then
+      update partner_app.touches set answered_at = least(to_timestamp(unix), now()), tap_unix = unix where id = t.id;
+      delete from partner_app.hellos where tap_unix = unix;
+      if found then delete from partner_app.pings where partner = l.partner and kind = 'hello' and done_at is null and created_at > now() - interval '1 minute'; end if;
+      if l.ping_back and not exists (select 1 from partner_app.pings where partner = l.partner and kind = 'back' and created_at > now() - interval '1 minute')
+      then insert into partner_app.pings (partner, kind) values (l.partner, 'back'); end if;
+    end if;
+  exception when others then raise warning 'partner early answer: %', sqlerrm; end;
+  return true;
+end $$;
+
+revoke execute on all functions in schema partner_app from public, anon, authenticated, service_role;
+
 notify pgrst, 'reload schema';
 commit;
