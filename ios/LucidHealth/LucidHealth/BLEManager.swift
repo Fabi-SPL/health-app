@@ -6455,6 +6455,12 @@ extension BLEManager: CBPeripheralDelegate {
         }
     }
 
+    // Its own typed function: written inline, the slower Intel build machine gives up on the types.
+    private static func vectorLength(_ x: Double, _ y: Double, _ z: Double) -> Double {
+        let sum: Double = x * x + y * y + z * z
+        return sum.squareRoot()
+    }
+
     private func handleIMUData(_ packet: WhoopPacket) {
         imuSampleCount += 1
         let d = packet.data
@@ -6473,8 +6479,8 @@ extension BLEManager: CBPeripheralDelegate {
             let gyroY  = Int16(d[8]) | (Int16(d[9]) << 8)
             let gyroZ  = Int16(d[10]) | (Int16(d[11]) << 8)
 
-            let accelMag = sqrt(Double(accelX)*Double(accelX) + Double(accelY)*Double(accelY) + Double(accelZ)*Double(accelZ))
-            let gyroMag = sqrt(Double(gyroX)*Double(gyroX) + Double(gyroY)*Double(gyroY) + Double(gyroZ)*Double(gyroZ))
+            let accelMag = Self.vectorLength(Double(accelX), Double(accelY), Double(accelZ))
+            let gyroMag = Self.vectorLength(Double(gyroX), Double(gyroY), Double(gyroZ))
             healthEngine.addIMUReading(accelMagnitude: accelMag, gyroMagnitude: gyroMag)
             // v98 — same legacy path: cache the single-frame value so realtime_health
             // gets at least something rather than NULL when only the legacy parser fires.
@@ -6502,7 +6508,7 @@ extension BLEManager: CBPeripheralDelegate {
         // Feed each frame to the health engine for movement-aware sleep staging.
         for f in frames {
             let accelMag = Double(f.accelMagnitudeMg) * 8.192   // back to int16 magnitude scale
-            let gyroMag = sqrt(Double(f.gyroX)*Double(f.gyroX) + Double(f.gyroY)*Double(f.gyroY) + Double(f.gyroZ)*Double(f.gyroZ))
+            let gyroMag = Self.vectorLength(Double(f.gyroX), Double(f.gyroY), Double(f.gyroZ))
             healthEngine.addIMUReading(accelMagnitude: accelMag, gyroMagnitude: gyroMag)
         }
         // v98 — cache mean of this batch for the next realtime_health push.
