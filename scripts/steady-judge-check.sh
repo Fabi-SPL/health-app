@@ -6,9 +6,11 @@ cd "$(dirname "$0")/.."
 SRC=ios/LucidHealth/LucidHealth/Views/LiveRideV3View.swift
 BOARD=ios/LucidHealth/LucidHealth/Views/Components/BoardKit.swift
 BLE=ios/LucidHealth/LucidHealth/BLEManager.swift
+# Reads its whole input. `| grep -q` stops at the first hit, and with pipefail the broken pipe turned a hit into a miss.
+has() { [ "$(grep -c -- "$1" || true)" != "0" ]; }
 
 # Static regression guard on BLEManager.swift (Build 313 root cause)
-if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'CBConnectPeripheralOptionEnableAutoReconnect'; then
+if grep -v '^[[:space:]]*//' "$BLE" | has 'CBConnectPeripheralOptionEnableAutoReconnect'; then
   echo "FAIL BLEManager still passes CBConnectPeripheralOptionEnableAutoReconnect"
   exit 1
 fi
@@ -21,7 +23,7 @@ echo "ok   static guard: no CBConnectPeripheralOptionEnableAutoReconnect + expon
 DIRECT_HAPTIC=$(grep -v '^[[:space:]]*//' "$BLE" | grep -c 'runHapticsPacket\|loopHapticsPacket' || true)
 GATED_HAPTIC=$(grep -v '^[[:space:]]*//' "$BLE" | grep -c 'StrapHapticGate\.packet(' || true)
 [ "$DIRECT_HAPTIC" = "0" ] && [ "$GATED_HAPTIC" = "1" ] || { echo "FAIL expected one gated CMD 79 write in BLEManager (direct $DIRECT_HAPTIC, gated $GATED_HAPTIC)"; exit 1; }
-if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'sendQuickTagNotification'; then
+if grep -v '^[[:space:]]*//' "$BLE" | has 'sendQuickTagNotification'; then
   echo "FAIL sendQuickTagNotification still present in BLEManager"
   exit 1
 fi
@@ -29,13 +31,13 @@ if grep -rn 'showDoubleTapSheet = true' ios/LucidHealth/LucidHealth/ | grep -v '
   echo "FAIL showDoubleTapSheet = true still active"
   exit 1
 fi
-if grep -v '^[[:space:]]*//' "$BLE" | grep -q 'SET_ALARM_TIME'; then
+if grep -v '^[[:space:]]*//' "$BLE" | has 'SET_ALARM_TIME'; then
   echo "FAIL SET_ALARM_TIME (CMD 66) still in BLEManager sweep"
   exit 1
 fi
 # Static regression guard against Build 324 launch deadlock (NWPathMonitor started on doubleTapIO calling doubleTapIO.sync)
 SB="ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift"
-if grep -v '^[[:space:]]*//' "$SB" | grep -q 'doubleTapPathMonitor\.start(queue:[[:space:]]*\(Self\.\)\?doubleTapIO)'; then
+if grep -v '^[[:space:]]*//' "$SB" | has 'doubleTapPathMonitor\.start(queue:[[:space:]]*\(Self\.\)\?doubleTapIO)'; then
   echo "FAIL SupabaseClient starts doubleTapPathMonitor on doubleTapIO (Build 324 SIGTRAP deadlock)"
   exit 1
 fi
@@ -55,7 +57,7 @@ code() { grep -v '^[[:space:]]*//' "$1"; }
 fail() { echo "FAIL $1"; exit 1; }
 SEQ=$(code "$BLE" | awk '/private func runConnectionSequence\(\)/{p=1} /private func startLivePulse\(\)/{p=0} p')
 [ "$(echo "$SEQ" | grep -n 'startLivePulse()' | head -1 | cut -d: -f1)" -lt "$(echo "$SEQ" | grep -n 'batteryPacket()' | head -1 | cut -d: -f1)" ] || fail "live pulse no longer starts before the handshake"
-echo "$SEQ" | grep -q 'gapCheckFromKey' || fail "a link that dies early hides its gap again"
+echo "$SEQ" | has 'gapCheckFromKey' || fail "a link that dies early hides its gap again"
 [ "$(code "$BLE" | grep -c 'stopHRPacket()')" = "2" ] || fail "live pulse is switched off somewhere new (only pauseLiveAndDownload and disconnect may)"
 PAUSE=$(code "$BLE" | awk '/private func pauseLiveAndDownload\(/{p=1} /private func endHistoryChunk\(/{p=0} p')
 [ "$(echo "$PAUSE" | grep -n 'fetchMinutesWithData' | head -1 | cut -d: -f1)" -lt "$(echo "$PAUSE" | grep -n 'stopHRPacket()' | head -1 | cut -d: -f1)" ] || fail "live pulse stops before the server answered"
@@ -76,14 +78,14 @@ TAP=$(code "$BLE" | awk '/private func handleDoubleTap\(/{p=1} /private func con
 [ "$(echo "$TAP" | grep -c 'confirmTap(')" = "1" ] || fail "the tap buzz runs outside the plain tap"
 [ "$(echo "$TAP" | grep -n 'cancelPartnerTouchSequence(stopMotor: false)' | head -1 | cut -d: -f1)" -lt "$(echo "$TAP" | grep -n 'confirmTap(' | head -1 | cut -d: -f1)" ] || fail "an answer during her heart no longer drops its second half"
 [ "$(code "$BLE" | grep -c 'tickQuietUntil = Date().addingTimeInterval(TapTick.afterEndSec)')" = "1" ] || fail "the wait after a tick no longer counts from its end"
-code "$SB" | awk '/func enqueueAndFlushDoubleTap\(/{p=1} /Task \{ await flushPendingDoubleTaps/{p=0} p' | grep -q 'doubleTapIO\.sync' || fail "the tap is no longer written to disk before the call returns"
+code "$SB" | awk '/func enqueueAndFlushDoubleTap\(/{p=1} /Task \{ await flushPendingDoubleTaps/{p=0} p' | has 'doubleTapIO\.sync' || fail "the tap is no longer written to disk before the call returns"
 RAMP=$(code "$BLE" | awk '/func fireWakeHapticRamp\(/{p=1} /func cancelWakeHapticRamp\(/{p=0} p')
-echo "$RAMP" | grep -q 'cancelPartnerTouchSequence(stopMotor: false)' || fail "an alarm no longer clears short buzzes and their stop"
+echo "$RAMP" | has 'cancelPartnerTouchSequence(stopMotor: false)' || fail "an alarm no longer clears short buzzes and their stop"
 [ "$(echo "$RAMP" | grep -c 'loops\|sendLoopBuzz\|tickQuietUntil\|lastTapTickAt')" = "0" ] || fail "the alarm depends on the short buzz code"
 AWAKE=$(code "$BLE" | awk '/func imAwake\(\)/{p=1} /func fireWakeHapticRamp\(/{p=0} p')
 [ "$(echo "$AWAKE" | grep -c 'sendLoopBuzz\|writeStrapHaptic\|sendHapticRaw\|confirmTap')" = "0" ] || fail "I'm awake buzzes again"
 HEART=$(code "$BLE" | awk '/private func deliverPartnerTouchIfEligible\(/{p=1} /private func scheduleSmartWakeBackup\(/{p=0} p')
-echo "$HEART" | grep -q 'asyncAfter(wallDeadline:' || fail "the pause inside a heart is off the wall clock"
+echo "$HEART" | has 'asyncAfter(wallDeadline:' || fail "the pause inside a heart is off the wall clock"
 [ "$(echo "$HEART" | grep -c 'forceStopHaptics\|asyncAfter(deadline:')" = "0" ] || fail "a heart is ended by a timed stop again"
 echo "ok   static guard: one sender for short buzzes, tap saved before its buzz, alarm and I'm awake untouched, hearts on the wall clock"
 
