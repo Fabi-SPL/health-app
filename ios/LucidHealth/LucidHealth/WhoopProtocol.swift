@@ -87,19 +87,93 @@ enum StrapHapticReason: String, CaseIterable {
     case strainLimit       = "strain_limit"
     case reconnect         = "reconnect"
     case debugTest         = "debug_test"
+    case tapConfirm        = "tap_confirm"
+    case presetTest        = "preset_test"
+}
+
+/// When the strap serves history and when live pulse runs. The strap does one or the other, so the pulse
+/// goes first and history takes turns behind it.
+enum HistoryTurn {
+    /// Night staging and the smart alarm read the backfill, so there the gap still downloads right at the connect.
+    static func downloadsFirst(sleeping: Bool, appActive: Bool, outsideAlarmWindow: Bool) -> Bool {
+        if !outsideAlarmWindow { return true }
+        return sleeping && !appActive
+    }
+
+    /// Live pulse between two chunks: asleep the staging needs the longer stretch.
+    static func liveSeconds(sleeping: Bool) -> TimeInterval { sleeping ? 300 : 12 }
+
+    /// The commands sent after a stream start (firmware, battery, raw capture off) run for 3.4 s. One of them
+    /// landing after the history request leaves the strap silent.
+    static func waitBeforeStop(sinceLiveStart: TimeInterval) -> TimeInterval { max(0, 5 - sinceLiveStart) }
+
+    /// 58,406 batches in 30 days: 99.9 % came within 8.3 s of the one before, the first one within 23.3 s.
+    static func stallSeconds(batches: Int) -> TimeInterval { batches > 0 ? 20 : 40 }
+
+    /// A stalled download that already moved the strap's read pointer has a rest worth asking for again.
+    static func keepsBacklogAfterStall(batches: Int) -> Bool { batches > 1 }
+}
+
+/// The strap stores one 93-byte record every second: pulse, beats, motion, skin contact, temperature and light
+/// sensors. The app kept pulse and beats for minutes without live data; the ack then erased the rest for good.
+enum StrapRecordFile {
+    static let recordSize = 93
+    static let recordsPerRequest = 3000
+    /// About a week of seconds.
+    static let maxBytes = 60_000_000
+
+    static func isRecord(version: UInt8, count: Int) -> Bool { version == 24 && count == recordSize }
+
+    /// False when the file is full. A record cut in half by an app kill is removed first, so all later ones stay readable.
+    static func append(_ chunk: Data, to url: URL, cap: Int = StrapRecordFile.maxBytes) throws -> Bool {
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int) ?? 0
+        guard size + chunk.count <= cap else { return false }
+        guard size > 0 else {
+            try chunk.write(to: url, options: .atomic)
+            return true
+        }
+        let h = try FileHandle(forWritingTo: url)
+        defer { try? h.close() }
+        try h.truncate(atOffset: UInt64(size - size % recordSize))
+        try h.seekToEnd()
+        try h.write(contentsOf: chunk)
+        return true
+    }
+
+    static func requests(_ file: Data) -> [Data] {
+        let whole = Data(file.prefix(file.count - file.count % recordSize))
+        let step = recordSize * recordsPerRequest
+        return stride(from: 0, to: whole.count, by: step).map { whole.subdata(in: $0..<min($0 + step, whole.count)) }
+    }
 }
 
 enum StrapHapticGate {
     static func decide(
         reason: StrapHapticReason,
         allowNapWake: Bool = true,
-        allowPartnerTouch: Bool = false
+        allowPartnerTouch: Bool = false,
+        allowTapConfirm: Bool = false,
+        allowPresetTest: Bool = false
     ) -> Bool {
         switch reason {
         case .smartAlarm: return true
         case .napWake:    return allowNapWake
         case .partnerTouch: return allowPartnerTouch
+        case .tapConfirm: return allowTapConfirm
+        case .presetTest: return allowPresetTest
         default:          return false
+        }
+    }
+
+    /// Without a loop count the strap runs 15 loops. The wake alarm and the nap wake live off that, so they always
+    /// get the one-byte command, whatever a caller passes. The short buzzes must name their loops.
+    static func packet(reason: StrapHapticReason, patternId: UInt8, loops: UInt8?) -> Data? {
+        switch reason {
+        case .tapConfirm, .partnerTouch, .presetTest:
+            guard let loops, loops > 0 else { return nil }
+            return WhoopProtocol.loopHapticsPacket(patternId: patternId, loops: loops)
+        default:
+            return WhoopProtocol.runHapticsPacket(patternId: patternId)
         }
     }
 }
@@ -109,19 +183,28 @@ enum PartnerTouchKind: String, CaseIterable, Equatable {
     case double = "double"
     case beat   = "beat"
 
-    var pulseWindows: [(start: Double, stop: Double)] {
+    /// One loop of pattern 0 takes about 0.76 s (688 full 15-loop runs on this strap, 11.1 to 12.1 s).
+    static let loopSlotSec: Double = 0.8
+    static let maxLateSec: TimeInterval = 1.5
+
+    /// The strap counts the loops itself, so no stop command has to arrive in time: a stop sent on a timer came late
+    /// whenever the phone slept, and every kind ran 11 s.
+    var bursts: [(start: Double, loops: UInt8)] {
         switch self {
-        case .long:
-            return [(0.0, 1.15)]
-        case .double:
-            return [(0.0, 0.26), (0.48, 0.74)]
-        case .beat:
-            return [(0.0, 0.18), (0.30, 0.50), (1.02, 1.20), (1.32, 1.52)]
+        case .long:   return [(0.0, 2)]
+        case .double: return [(0.0, 1), (1.3, 1)]
+        case .beat:   return [(0.0, 2), (2.1, 2)]
         }
     }
 
+    /// A second half that comes late reads as a second heart, so it is dropped.
+    static func stillFits(plannedAt: Date, now: Date) -> Bool {
+        now.timeIntervalSince(plannedAt) <= maxLateSec
+    }
+
     var selfMotorQuietSec: TimeInterval {
-        (pulseWindows.last?.stop ?? 1.2) + 0.75
+        guard let last = bursts.last else { return 2 }
+        return last.start + Double(last.loops) * Self.loopSlotSec + 0.75
     }
 }
 
@@ -212,6 +295,188 @@ enum PartnerTouchGate {
     }
 }
 
+/// Asleep, awake or not known, read from the live pulse on the phone. Same rule as partner_app.sleep_now on the server:
+/// the strap only sends beats while the wrist is still, and the live sleep label is wrong in a third of his sleep.
+struct WristSleepRead: Codable, Equatable {
+    enum State: String { case asleep, awake, unknown }
+
+    struct Minute: Codable, Equatable {
+        let m: Int
+        var n = 0
+        var sum = 0
+        var squares = 0
+        var beats = 0
+
+        var spread: Double {
+            guard n > 0 else { return 0 }
+            let mean = Double(sum) / Double(n)
+            return max(0, Double(squares) / Double(n) - mean * mean).squareRoot()
+        }
+        var beatShare: Double { n > 0 ? Double(beats) / Double(n) : 0 }
+        var still: Bool { n > 0 && beatShare >= 0.65 && spread <= 3.6 }
+        var moving: Bool { spread > 0 && beatShare < 0.4 }
+        var seen: Bool { n >= 20 }
+    }
+
+    static let keepMinutes = 70
+    private(set) var minutes: [Minute] = []
+
+    /// True when a new minute began: the moment to save.
+    @discardableResult
+    mutating func add(hr: Int, hasBeats: Bool, at now: Date) -> Bool {
+        guard hr >= 30, hr <= 220 else { return false }
+        let m = Int(now.timeIntervalSince1970 / 60)
+        if let last = minutes.last, last.m > m { minutes.removeAll { $0.m >= m } }
+        let isNew = minutes.last?.m != m
+        if isNew {
+            minutes.append(Minute(m: m))
+            minutes.removeAll { $0.m <= m - Self.keepMinutes }
+        }
+        let i = minutes.count - 1
+        minutes[i].n += 1
+        minutes[i].sum += hr
+        minutes[i].squares += hr * hr
+        minutes[i].beats += hasBeats ? 1 : 0
+        return isNew
+    }
+
+    func state(at now: Date, timeZone: TimeZone = .current) -> State {
+        let m = Int(now.timeIntervalSince1970 / 60)
+        var ago: [Int: Minute] = [:]
+        for x in minutes where x.m < m && x.m >= m - Self.keepMinutes { ago[m - 1 - x.m] = x }
+        func count(_ range: Range<Int>, _ test: (Minute) -> Bool) -> Int {
+            range.reduce(0) { $0 + (ago[$1].map(test) == true ? 1 : 0) }
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let hour = cal.component(.hour, from: now)
+        let night = hour >= 21 || hour < 12
+        let still10 = count(0..<10) { $0.still }
+        let seen30 = count(0..<30) { $0.seen }
+        if night {
+            let quietest = (0..<20).map { j in count(j..<(j + 10)) { $0.still } }.max() ?? 0
+            if count(0..<10, { $0.moving }) < 8 && quietest >= 6 { return .asleep }
+        } else if count(0..<30, { $0.still }) >= 25 {
+            return .asleep
+        }
+        if count(0..<10, { $0.seen }) < 8 { return .unknown }
+        if !night && seen30 < 25 && still10 >= 8 { return .unknown }
+        return .awake
+    }
+}
+
+/// One short buzz right after a double tap: the tap was registered and saved. Nothing about who saw it.
+enum TapTick {
+    static let presets: ClosedRange<UInt8> = 0...6
+    static let loops: UInt8 = 1
+    static let minGapSec: TimeInterval = 3
+    /// A buzz right after a tap can read as one more tap (41 of 1,024 buzzes, within 0.7 s). Her hearts wait this long too.
+    static let afterEndSec: TimeInterval = 1.5
+    /// Counted from the send, in case the strap's end event never comes.
+    static let quietSec: TimeInterval = 2.6
+    /// The strap took more loops than asked for. The longest a tap is ever ignored.
+    static let quietIfLongSec: TimeInterval = 5
+    static let tooLongSec: Double = 2.5
+    /// The strap hands old taps over again after a dropout. Those never buzz.
+    static let maxTapAgeSec: TimeInterval = 8
+
+    /// nil means buzz now.
+    static func heldReason(
+        preset: UInt8?,
+        tapAge: TimeInterval,
+        gate: PartnerTouchBlockReason,
+        sleep: WristSleepRead.State,
+        appActive: Bool,
+        sinceLastTick: TimeInterval?
+    ) -> String? {
+        guard let preset, presets.contains(preset) else { return "off" }
+        guard abs(tapAge) <= maxTapAgeSec else { return "late_tap" }
+        guard gate == .allowed else { return gate.rawValue }
+        if sleep == .asleep { return "asleep" }
+        if sleep == .unknown && !appActive { return "sleep_unknown" }
+        if let since = sinceLastTick, since >= 0, since < minGapSec { return "too_soon" }
+        return nil
+    }
+}
+
+/// The strap answers every buzz with its pattern, its loop count and its own start and end time.
+struct LoopBuzzWatch {
+    struct Length: Equatable {
+        let reason: StrapHapticReason
+        let patternId: UInt8
+        let loops: UInt8
+        let seconds: Double
+        let stopped: Bool
+    }
+
+    private struct Sent { let id: Int; let reason: StrapHapticReason; let patternId: UInt8; let loops: UInt8; let at: Date }
+    private var sent: Sent?
+    private var lastId = 0
+    private var firedAt: Double?
+
+    static let maxClockGapSec: Double = 10
+
+    static func parse(_ data: Data) -> (at: Double, tail: [UInt8])? {
+        let b = [UInt8](data)
+        guard b.count >= 11, let at = strapTime(data) else { return nil }
+        return (at, Array(b[9...]))
+    }
+
+    /// When it happened, on the strap's own clock. Every strap event starts with it.
+    static func strapTime(_ data: Data) -> Double? {
+        let b = [UInt8](data)
+        guard b.count >= 7 else { return nil }
+        let unix = UInt32(b[1]) | UInt32(b[2]) << 8 | UInt32(b[3]) << 16 | UInt32(b[4]) << 24
+        let part = UInt16(b[5]) | UInt16(b[6]) << 8
+        return Double(unix) + Double(part) / 32768
+    }
+
+    /// The strap repeats old events after a dropout, so a row carries the time of the buzz. nil when the strap clock is off.
+    static func rowTime(_ data: Data, now: Date) -> Date? {
+        guard let at = strapTime(data) else { return nil }
+        let age = now.timeIntervalSince1970 - at
+        return age > -60 && age < 7 * 86400 ? Date(timeIntervalSince1970: at) : nil
+    }
+
+    /// What the haptic_fired row says about one of our short buzzes. nil for an alarm buzz and for a repeated old event.
+    func rowData(_ data: Data, tapAt: Double?) -> [String: Any]? {
+        guard let sent, let e = Self.parse(data), e.tail.count >= 2, e.tail[0] == sent.patternId,
+              abs(e.at - sent.at.timeIntervalSince1970) <= Self.maxClockGapSec else { return nil }
+        let tick = sent.reason == .tapConfirm
+        var d: [String: Any] = ["reason": tick ? "tap_tick" : sent.reason.rawValue, "preset": Int(sent.patternId),
+                                "loops_asked": Int(sent.loops), "loops": Int(e.tail[1])]
+        if tick, let tapAt, e.at >= tapAt { d["ms_after_tap"] = Int(((e.at - tapAt) * 1000).rounded()) }
+        return d
+    }
+
+    @discardableResult
+    mutating func noteSent(reason: StrapHapticReason, patternId: UInt8, loops: UInt8, at: Date) -> Int {
+        lastId += 1
+        sent = Sent(id: lastId, reason: reason, patternId: patternId, loops: loops, at: at)
+        firedAt = nil
+        return lastId
+    }
+
+    mutating func reset() { sent = nil; firedAt = nil }
+
+    func waitsForEnd(of id: Int) -> Bool { sent?.id == id }
+
+    /// The loop count the strap took, when it is more than asked for.
+    mutating func fired(_ data: Data) -> (reason: StrapHapticReason, loops: UInt8)? {
+        guard let sent, let e = Self.parse(data), e.tail.count >= 2, e.tail[0] == sent.patternId,
+              abs(e.at - sent.at.timeIntervalSince1970) <= Self.maxClockGapSec else { return nil }
+        firedAt = e.at
+        return e.tail[1] > sent.loops ? (sent.reason, e.tail[1]) : nil
+    }
+
+    mutating func ended(_ data: Data) -> Length? {
+        guard let s = sent, let from = firedAt, let e = Self.parse(data), e.tail.count >= 2,
+              e.at >= from, e.at - from < 60 else { return nil }
+        reset()
+        return Length(reason: s.reason, patternId: s.patternId, loops: s.loops, seconds: e.at - from, stopped: e.tail[1] != 0)
+    }
+}
+
 enum DoubleTapAction: Equatable {
     case dropHistoryReplay
     case silenceRingingAlarm
@@ -226,21 +491,32 @@ enum DoubleTapRouter {
         isDownloadingHistory: Bool,
         isAlarmRinging: Bool,
         lastAlarmSilenceAt: Date? = nil,
-        partnerMotorQuietUntil: Date? = nil,
+        tickQuietUntil: Date? = nil,
+        lastTapUnix: UInt32? = nil,
         rawData: Data,
         now: Date = Date()
     ) -> DoubleTapAction {
-        if isDownloadingHistory { return .dropHistoryReplay }
+        // A download repeats taps from hours ago. One from this moment is real: it stops an alarm and it reaches her.
+        if isDownloadingHistory && !isFresh(rawData, now: now) { return .dropHistoryReplay }
         if isAlarmRinging { return .silenceRingingAlarm }
+        let strapUnix = WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now)
+        if strapUnix == lastTapUnix { return .dropIgnoredTap(reason: "same_tap") }
         if let silencedAt = lastAlarmSilenceAt,
            now.timeIntervalSince(silencedAt) >= 0,
            now.timeIntervalSince(silencedAt) < postAlarmBounceSec {
             return .dropIgnoredTap(reason: "post_alarm_bounce")
         }
-        if let quietUntil = partnerMotorQuietUntil, now < quietUntil {
-            return .dropIgnoredTap(reason: "partner_motor_active")
+        // Only the tick holds taps back. A tap while her heart still buzzes is his answer, and the strap ends the buzz itself.
+        if let quietUntil = tickQuietUntil, now < quietUntil {
+            return .dropIgnoredTap(reason: "tick_motor_active")
         }
-        return .emitRawOnly(strapUnix: WhoopProtocol.parseDoubleTapTimestamp(rawData, fallback: now))
+        return .emitRawOnly(strapUnix: strapUnix)
+    }
+
+    /// Strict: without a readable strap time a tap is never called fresh.
+    static func isFresh(_ rawData: Data, now: Date) -> Bool {
+        guard let at = LoopBuzzWatch.strapTime(rawData) else { return false }
+        return abs(now.timeIntervalSince1970 - at) <= TapTick.maxTapAgeSec
     }
 }
 
@@ -759,6 +1035,18 @@ struct WhoopProtocol {
     /// Run a specific haptic pattern by ID
     static func runHapticsPacket(patternId: UInt8) -> Data {
         buildPacket(type: .command, cmd: .runHapticsPattern, data: Data([patternId]))
+    }
+
+    /// The same command with its loop count: [pattern, loops, 0, 0, 0].
+    static func loopHapticsPacket(patternId: UInt8, loops: UInt8) -> Data {
+        buildPacket(type: .command, cmd: .runHapticsPattern, data: Data([patternId, loops, 0, 0, 0]))
+    }
+
+    /// Reply to CMD 80, e.g. 0a 01 07 00 20: two header bytes, then how many presets the strap has.
+    static func parseHapticPresetCount(_ data: Data) -> Int? {
+        let b = [UInt8](data)
+        guard b.count >= 3, b[1] == 1, b[2] >= 1, b[2] <= 32 else { return nil }
+        return Int(b[2])
     }
 
     /// Stop any currently playing haptic pattern

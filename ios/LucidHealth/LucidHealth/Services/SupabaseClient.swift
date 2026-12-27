@@ -2007,11 +2007,12 @@ class SupabaseClient {
     }
 
     /// Returns set of unix-second-epochs of minutes that already have realtime_health
-    /// rows in the window. iOS converts to a Set<Int> for O(1) lookup during dedup.
-    func fetchMinutesWithData(since: Date, until: Date) async -> Set<Int> {
+    /// rows in the window. iOS converts to a Set<Int> for O(1) lookup during dedup. nil means the server did not
+    /// answer: reading that as "nothing covered" once stored a whole chunk twice.
+    func fetchMinutesWithData(since: Date, until: Date) async -> Set<Int>? {
         do {
             try await ensureAuth()
-            guard let token = accessToken else { return [] }
+            guard let token = accessToken else { return nil }
             let isoFmt = ISO8601DateFormatter()
             isoFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             let body: [String: Any] = [
@@ -2051,7 +2052,7 @@ class SupabaseClient {
             guard code < 300,
                   let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 log("fetchMinutesWithData failed HTTP \(code)")
-                return []
+                return nil
             }
             // Sanity: warn if response was still truncated (i.e. >100k minutes,
             // which would mean a multi-month window — shouldn't happen).
@@ -2065,7 +2066,7 @@ class SupabaseClient {
             return Set(arr.compactMap { ($0["minute_epoch"] as? NSNumber)?.intValue })
         } catch {
             log("fetchMinutesWithData error: \(error.localizedDescription)")
-            return []
+            return nil
         }
     }
 
@@ -2182,6 +2183,29 @@ class SupabaseClient {
         } catch {
             log("Raw history push error: \(error.localizedDescription)")
             return (uploaded, rows.count - uploaded)
+        }
+    }
+
+    /// Full strap records, 93 bytes each, back to back. Nil when the server stored them, otherwise what went wrong.
+    func pushStrapRecords(_ data: Data) async -> String? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken else { return "no login" }
+            var req = URLRequest(url: URL(string: "\(baseURL)/rest/v1/rpc/strap_records_in")!)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 60
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["p_b64": data.base64EncodedString()])
+            let (body, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code < 300, code >= 200 else {
+                return "http \(code) \(String(data: body, encoding: .utf8)?.prefix(120) ?? "")"
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -2656,7 +2680,8 @@ class SupabaseClient {
     /// "body_location", "console_log".
     func pushWhoopEvent(type eventType: String,
                         data eventData: [String: Any]? = nil,
-                        rawBytes: Data? = nil) {
+                        rawBytes: Data? = nil,
+                        at: Date? = nil) {
         if eventType == "double_tap" {
             enqueueAndFlushDoubleTap(data: eventData, rawBytes: rawBytes)
             return
@@ -2676,7 +2701,7 @@ class SupabaseClient {
                 var body: [String: Any] = [
                     "user_id": userId,
                     "event_type": eventType,
-                    "recorded_at": ISO8601DateFormatter().string(from: Date()),
+                    "recorded_at": ISO8601DateFormatter().string(from: at ?? Date()),
                     "source": "whoop_ble"
                 ]
                 if let ed = eventData { body["event_data"] = ed }

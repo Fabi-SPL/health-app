@@ -47,15 +47,21 @@ struct RootTabView: View {
                 .environmentObject(bleManager)
         }
         .sheet(isPresented: $showSettingsShot) {
-            NavigationStack { SettingsView() }
-                .environmentObject(bleManager)
-                .lucidRendered(.settings)
+            if LucidScreen.current == .strapBuzz {
+                NavigationStack { DiagnosticsView(bleManager: bleManager) }
+                    .environmentObject(bleManager)
+                    .lucidRendered(.strapBuzz)
+            } else {
+                NavigationStack { SettingsView() }
+                    .environmentObject(bleManager)
+                    .lucidRendered(.settings)
+            }
         }
         .task {
             modeStore.start(engine: bleManager.healthEngine)
             maybeShowWindDown(modeStore.current)
             switch LucidScreen.current {
-            case .settings:
+            case .settings, .strapBuzz:
                 try? await Task.sleep(for: .seconds(1.5))
                 showSettingsShot = true
             default:

@@ -24,6 +24,7 @@ enum LucidScreen: String {
     case liveJog = "live-jog"
     case liveGym = "live-gym"
     case napArmed = "nap-armed"
+    case strapBuzz = "strap-buzz"
 
     static let current: LucidScreen? = {
         #if DEBUG

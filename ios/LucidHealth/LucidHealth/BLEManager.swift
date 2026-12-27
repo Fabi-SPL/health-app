@@ -11,6 +11,8 @@ import MachO
 
 extension Notification.Name {
     static let whoopDoubleTapReceived = Notification.Name("whoopDoubleTapReceived")
+    /// The strap's backlog has landed on the server.
+    static let strapHistoryCaughtUp = Notification.Name("strapHistoryCaughtUp")
 }
 
 enum ConnectionState: String {
@@ -58,6 +60,27 @@ class BLEManager: NSObject, ObservableObject {
     private var lastLivePulseBpm: Int = 0
     private var partnerMotorQuietUntil: Date = .distantPast
     private var partnerTouchWorkItems: [DispatchWorkItem] = []
+
+    // The short buzz after a double tap. The choice lives in UserDefaults, the published values are for the card.
+    static let tapTickPresetKey = "lucid_tap_tick_preset"      // 0 to 6, -1 = off
+    static let tapTickTooLongKey = "lucid_tap_tick_too_long"   // build in which the strap ran far longer than one loop
+    static let wristSleepKey = "lucid_wrist_sleep_minutes"
+    static let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+    @Published var tapTickPreset: Int = BLEManager.activeTapTickPreset.map { Int($0) } ?? -1
+    @Published var tapTickNote: String = ""
+    @Published var tapPresetLengths: [Int: String] = [:]
+    private var presetBeforeTest: Int = 0
+    private var loopBuzzWatch = LoopBuzzWatch()                // under partnerTouchLock
+    private var tickQuietUntil: Date = .distantPast            // bleQueue
+    private var lastTapTickAt: Date?                           // bleQueue
+    private var lastTapUnix: UInt32?                           // bleQueue
+    private var tickTapAt: Double?                             // bleQueue, strap time of the tap the last tick belongs to
+    private var appIsActive = false                            // bleQueue
+    private lazy var wristSleep: WristSleepRead = {            // bleQueue
+        guard let d = UserDefaults.standard.data(forKey: Self.wristSleepKey),
+              let saved = try? JSONDecoder().decode(WristSleepRead.self, from: d) else { return WristSleepRead() }
+        return saved
+    }()
     private lazy var deliveredPartnerTouchOrder: [String] = {
         UserDefaults.standard.stringArray(forKey: Self.deliveredPartnerTouchIdsKey) ?? []
     }()
@@ -344,6 +367,65 @@ class BLEManager: NSObject, ObservableObject {
             self.bleQueue.async { self.v25UploadInFlight = false }
         }
     }
+
+    private var recordOutboxURL: URL {
+        pendingHistoryURL.deletingLastPathComponent().appendingPathComponent("history_records_outbox.bin")
+    }
+
+    /// Writes the full strap records to disk. Runs on bleQueue before every ack; on an error they wait for the next one.
+    private func persistRecords() {
+        guard !historyRecordBytes.isEmpty else { return }
+        do {
+            if try !StrapRecordFile.append(historyRecordBytes, to: recordOutboxURL) {
+                supabase.pushDebugLog(key: "history_records_full", value: "dropped=\(historyRecordBytes.count / StrapRecordFile.recordSize)")
+            }
+            historyRecordBytes.removeAll(keepingCapacity: true)
+        } catch {
+            supabase.pushDebugLog(key: "history_records_error", value: error.localizedDescription)
+            if historyRecordBytes.count > 4_000_000 { historyRecordBytes.removeAll() }
+        }
+    }
+
+    /// A file is deleted only once the server has taken all of it; sending the same records twice is harmless.
+    private func uploadRecordOutbox() {
+        persistRecords()
+        guard !recordUploadInFlight else { return }
+        let fm = FileManager.default
+        let dir = recordOutboxURL.deletingLastPathComponent()
+        if fm.fileExists(atPath: recordOutboxURL.path) {
+            let aside = dir.appendingPathComponent("history_records_upload_\(Int(Date().timeIntervalSince1970 * 1000)).bin")
+            try? fm.moveItem(at: recordOutboxURL, to: aside)
+        }
+        var files = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("history_records_upload_") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if files.count > 300 {
+            for f in files.prefix(files.count - 300) { try? fm.removeItem(at: f) }
+            supabase.pushDebugLog(key: "history_records_full", value: "files=\(files.count) dropped_oldest=\(files.count - 300)")
+            files = Array(files.suffix(300))
+        }
+        guard !files.isEmpty else { return }
+        recordUploadInFlight = true
+        let pending = files
+        Task { [weak self] in
+            guard let self else { return }
+            var sent = 0, done = 0
+            var problem: String?
+            for f in pending {
+                guard let data = try? Data(contentsOf: f) else { break }
+                for part in StrapRecordFile.requests(data) {
+                    problem = await self.supabase.pushStrapRecords(part)
+                    if problem != nil { break }
+                    sent += part.count / StrapRecordFile.recordSize
+                }
+                guard problem == nil else { break }
+                try? FileManager.default.removeItem(at: f)
+                done += 1
+            }
+            self.supabase.pushDebugLog(key: "history_records_upload", value: "files=\(pending.count) done=\(done) records=\(sent) problem=\(problem ?? "none")")
+            self.bleQueue.async { self.recordUploadInFlight = false }
+        }
+    }
     var reSessionId: String = UUID().uuidString
     var debugPacketsThisSession: Int = 0
     let maxDebugPacketsPerSession: Int = 15000  // hard cap — prevents runaway volume
@@ -471,6 +553,8 @@ class BLEManager: NSObject, ObservableObject {
     private var historyRawV25: [String] = []
     private var historyV25ThisChunk = 0
     private var v25UploadInFlight = false
+    private var historyRecordBytes = Data()
+    private var recordUploadInFlight = false
 
     // Standard BLE Device Information Service (0x180A)
     private let deviceInfoServiceUUID = CBUUID(string: "180A")
@@ -643,6 +727,12 @@ class BLEManager: NSObject, ObservableObject {
         ) { [weak self] _ in
             self?.syncSharedHealthData()
             self?.log("Cold-start widget sync: shared health data written to App Group")
+        }
+
+        for (name, active) in [(UIApplication.didBecomeActiveNotification, true), (UIApplication.willResignActiveNotification, false)] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.bleQueue.async { self?.appIsActive = active }
+            }
         }
 
         // High-frequency broadcast toggle observer — when Fabi flips the toggle
@@ -1362,17 +1452,9 @@ class BLEManager: NSObject, ObservableObject {
             log("Can't sync — not connected (state: \(connectionState.rawValue))")
             return
         }
-        // Stop live HR first
-        if let p = peripheral, let c = cmdToStrap {
-            p.writeValue(WhoopProtocol.stopHRPacket(), for: c, type: .withResponse)
-        }
-        pushTimer?.invalidate()
         flushReadings()
-
         log("Manual history sync triggered")
-        bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.startHistoryDownload()
-        }
+        pauseLiveAndDownload()
     }
 
     // v116: the strap records every second into its own queue and always serves the OLDEST unacked
@@ -1390,8 +1472,17 @@ class BLEManager: NSObject, ObservableObject {
     private var historyUploadFailedAt = Date.distantPast
     // A chunk pause leaves the rest of a real gap on the strap. That rest is not queue upkeep, so it
     // drains whether the engine thinks he is asleep or not; only the alarm window holds it.
-    private var historyBacklogPending = false
+    // Saved, because live pulse now starts before the download: after a relaunch the server sees fresh rows and no gap.
+    private static let historyBacklogKey = "lucid_history_backlog_pending"
+    private var historyBacklogPending = UserDefaults.standard.bool(forKey: BLEManager.historyBacklogKey) {
+        didSet { if historyBacklogPending != oldValue { UserDefaults.standard.set(historyBacklogPending, forKey: Self.historyBacklogKey) } }
+    }
     private var lastDrainSkipLog = Date.distantPast
+    private var historyUploadedSinceDrain = 0
+    private var sequenceStartedAt = Date.distantPast
+    // Start of the first connect whose gap check never finished. A link that dies after 2 s now leaves live rows
+    // behind, and measured from its successor the server would see no gap at all.
+    private let gapCheckFromKey = "lucid_gap_check_from"
     private var liveResumedAt = Date.distantPast
     private var lastRSSIRead = Date.distantPast
     private var rssiLog: [(at: Date, dbm: Int)] = []
@@ -1419,12 +1510,57 @@ class BLEManager: NSObject, ObservableObject {
         supabase.pushDebugLog(key: "history_drain_skipped", value: "reason=\(reason) backlog=1")
     }
 
-    /// Watchdog tick (bleQueue, every 30 s while streaming).
+    /// The covered minutes load while live pulse still runs. With the pulse off and nothing arriving over
+    /// Bluetooth, iOS froze the app in that wait 13 times in 45 days, 4 to 9 min each.
+    private func pauseLiveAndDownload(gapStart: Date? = nil, chunkRecords: Int? = nil) {
+        // Rows still uploading are not in the covered set yet and would be stored twice.
+        guard !historyUploadInFlight else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            // As deep as the finalizer accepts (14 days), or stored minutes would upload again.
+            let covered = await self.supabase.fetchMinutesWithData(
+                since: Date().addingTimeInterval(-self.historyAcceptDepth), until: Date())
+            self.bleQueue.async {
+                guard let covered else {
+                    self.supabase.pushDebugLog(key: "history_drain_skipped", value: "reason=covered_minutes_failed backlog=\(self.historyBacklogPending ? 1 : 0)")
+                    return
+                }
+                let wait = HistoryTurn.waitBeforeStop(sinceLiveStart: Date().timeIntervalSince(self.liveResumedAt))
+                self.bleQueue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    guard let self, !self.isDownloadingHistory, !self.historyUploadInFlight, !LiveWorkout.isOn,
+                          let p = self.peripheral, let c = self.cmdToStrap else { return }
+                    p.writeValue(WhoopProtocol.stopHRPacket(), for: c, type: .withResponse)
+                    self.bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                        guard let self, !self.isDownloadingHistory else { return }
+                        self.startHistoryDownload(overrideGapStart: gapStart, chunkRecords: chunkRecords, covered: covered)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A command sent into a running download leaves the strap silent until the timeout: one "I'm awake" tap
+    /// cost 9 min of sync. So the chunk ends here, live pulse comes back and the rest follows as backlog.
+    private func endHistoryChunk(reason: String) {
+        bleQueue.async { [weak self] in
+            guard let self, self.isDownloadingHistory, !self.isManualBackfillMode else { return }
+            self.supabase.pushDebugLog(key: "history_chunk_pause", value: "trigger=auto-reconnect reason=\(reason) batch=\(self.historyBatchCount) records=\(self.historyBuffer.count) trim=0")
+            if let p = self.peripheral, let c = self.cmdToStrap {
+                p.writeValue(WhoopProtocol.abortHistoricalTransmitsPacket(), for: c, type: .withResponse)
+            }
+            self.historyBacklogPending = true
+            self.historySyncTimer?.cancel(); self.historySyncTimer = nil
+            self.finishHistoryDownload()
+        }
+    }
+
+    /// Watchdog tick (bleQueue, every 30 s while streaming), and 12 s after a chunk has uploaded.
     private func considerHistoryDrain() {
         let backlog = historyBacklogPending
         // a drain turns live heart rate off; during a workout the strap keeps the rows until it is over
         guard !LiveWorkout.isOn else { logDrainSkip("live_workout"); return }
         guard !isDownloadingHistory, !historyUploadInFlight, peripheral != nil, cmdToStrap != nil, backlog || historyDrainDue,
+              Date().timeIntervalSince(liveResumedAt) >= HistoryTurn.liveSeconds(sleeping: false),
               Date().timeIntervalSince(lastDrainAttempt) > (backlog ? 60 : 10 * 60) else { return }
         guard Date().timeIntervalSince(historyUploadFailedAt) > 15 * 60 else { logDrainSkip("upload_failed_recently"); return }
         guard Date().timeIntervalSince(lastDataReceived) < 60 else { logDrainSkip("no_live_data"); return }
@@ -1443,22 +1579,18 @@ class BLEManager: NSObject, ObservableObject {
             self.bleQueue.async {
                 // Asleep, a backlog still drains, but live HR gets 5 min between chunks for the night's staging.
                 let allowed = backlog
-                    ? self.historyDrainAllowed(sleeping: false) && Date().timeIntervalSince(self.liveResumedAt) >= (sleeping ? 300 : 30)
+                    ? self.historyDrainAllowed(sleeping: false) && Date().timeIntervalSince(self.liveResumedAt) >= HistoryTurn.liveSeconds(sleeping: sleeping)
                     : self.historyDrainAllowed(sleeping: sleeping)
                 guard !self.isDownloadingHistory, !self.historyUploadInFlight, allowed, !LiveWorkout.isOn,
-                      let p = self.peripheral, let c = self.cmdToStrap else {
+                      self.peripheral != nil, self.cmdToStrap != nil else {
                     self.logDrainSkip(allowed ? "busy" : (backlog && self.historyDrainAllowed(sleeping: false) ? "live_turn" : "alarm_window"))
                     return
                 }
                 let at = UserDefaults.standard.double(forKey: self.historyDrainedKey)
                 let mins = at > 0 ? Int((Date().timeIntervalSince1970 - at) / 60) : -1
                 self.supabase.pushDebugLog(key: "history_drain_start", value: "reason=\(backlog ? "backlog" : "periodic") mins_since_drained=\(mins)")
-                p.writeValue(WhoopProtocol.stopHRPacket(), for: c, type: .withResponse)
-                self.bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self, !self.isDownloadingHistory else { return }
-                    // A chunk keeps live HR off for up to ~12 min; asleep, a third of the size keeps the night staged.
-                    self.startHistoryDownload(chunkRecords: sleeping ? 1000 : self.historyChunkRecords)
-                }
+                // A chunk keeps live HR off for about 50 s; asleep, a third of the size keeps the night staged.
+                self.pauseLiveAndDownload(chunkRecords: sleeping ? 1000 : self.historyChunkRecords)
             }
         }
     }
@@ -1490,16 +1622,24 @@ class BLEManager: NSObject, ObservableObject {
         // sequence. The gap-check scopes the server cursor to rows older than
         // this, so handshake-window packets (stamped now() by the DB) can't
         // poison the staleness read. Captured by value into the +4.5s closure.
-        let connectStart = Date()
+        let sequenceStart = Date()
+        sequenceStartedAt = sequenceStart
+        let owedFrom = UserDefaults.standard.double(forKey: gapCheckFromKey)
+        let connectStart = owedFrom > 0 ? Date(timeIntervalSince1970: owedFrom) : sequenceStart
+        UserDefaults.standard.set(connectStart.timeIntervalSince1970, forKey: gapCheckFromKey)
 
-        // Mid-workout the pulse comes back first; the handshake below runs beside it and a gap waits for later.
-        let liveFirst = LiveWorkout.isOn
-        if liveFirst { startRealtimeStreaming() }
+        // Read before live pulse starts, since every live row moves it.
+        let localLastSync = getLastSyncTimestamp()
+
+        // The pulse comes back first on every connect; the handshake below runs beside it. Behind the handshake
+        // and the download it took 37 s (median of 215 reconnects), and a third of the links died before one beat.
+        let workout = LiveWorkout.isOn
+        if workout { startRealtimeStreaming() } else { startLivePulse() }
 
         log("Step 1: Requesting battery...")
         p.writeValue(WhoopProtocol.batteryPacket(), for: char, type: .withResponse)
 
-        if !liveFirst || !clockSyncedThisLaunch {
+        if !workout || !clockSyncedThisLaunch {
             bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
                 self.log("Step 2: Requesting clock...")
@@ -1522,7 +1662,7 @@ class BLEManager: NSObject, ObservableObject {
             }
         }
 
-        if !liveFirst {
+        if !workout {
             bleQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                 guard let self, let p = self.peripheral, let c = self.cmdToStrap else { return }
                 self.log("Step 4: Requesting device status...")
@@ -1543,7 +1683,12 @@ class BLEManager: NSObject, ObservableObject {
 
         // After Step 4/4b: when CMD 35 + haptic list landed after CMD 22, 130 of 139 syncs froze after ~5 packets.
         bleQueue.asyncAfter(deadline: .now() + 4.5) { [weak self] in
-            guard let self, let _ = self.peripheral, let _ = self.cmdToStrap else { return }
+            guard let self, let _ = self.peripheral, let _ = self.cmdToStrap,
+                  self.sequenceStartedAt == sequenceStart else { return }
+
+            // Asked again after the hello at 3.0 s, which can drop the strap's notify state, and before the
+            // server answers, so an offline phone still shows a pulse.
+            if !workout { self.startRealtimeStreaming() }
 
             // v138: SERVER-AUTHORITATIVE + FAIL-SAFE gap detection.
             //
@@ -1562,7 +1707,6 @@ class BLEManager: NSObject, ObservableObject {
             // The local UserDefaults timestamp is NO LONGER in the decision — it
             // is kept only in the shadow log as an audit of the old logic.
             let deviceId = self.peripheral?.identifier.uuidString ?? "unknown"
-            let localLastSync = self.getLastSyncTimestamp()
             let localGapMin = Int(Date().timeIntervalSince(localLastSync) / 60)
             // Strap holds ~72h; on any "we can't prove freshness" path we pull the
             // whole buffer and let minute-dedup discard what's already covered.
@@ -1572,8 +1716,12 @@ class BLEManager: NSObject, ObservableObject {
                 guard let self else { return }
                 let cursor = await self.supabase.fetchSyncCursor(before: connectStart)
                 let serverMins = cursor?.minutesSinceLast
-                let sleeping = await MainActor.run { self.healthEngine.sleepDetected }
+                let (sleeping, appActive) = await MainActor.run {
+                    (self.healthEngine.sleepDetected, UIApplication.shared.applicationState == .active)
+                }
                 let drainNow = self.historyDrainDue && self.historyDrainAllowed(sleeping: sleeping)
+                let downloadFirst = !workout && HistoryTurn.downloadsFirst(
+                    sleeping: sleeping, appActive: appActive, outsideAlarmWindow: self.historyDrainAllowed(sleeping: false))
 
                 // Resolve the authoritative decision + the backfill start boundary.
                 let usedSource: String
@@ -1620,19 +1768,33 @@ class BLEManager: NSObject, ObservableObject {
                 )
 
                 self.bleQueue.async { [weak self] in
-                    guard let self, self.peripheral != nil, self.cmdToStrap != nil else { return }
-                    if liveFirst {
-                        if willDownload { self.historyBacklogPending = true }
-                    } else if willDownload {
+                    guard let self else { return }
+                    // Noted before looking at the link, which may be gone again by now.
+                    if willDownload { self.historyBacklogPending = true }
+                    if self.sequenceStartedAt == sequenceStart { UserDefaults.standard.removeObject(forKey: self.gapCheckFromKey) }
+                    guard willDownload else {
+                        self.log("No gap (\(usedSource), \(gapMinutes) min)")
+                        return
+                    }
+                    guard self.peripheral != nil, self.cmdToStrap != nil, self.sequenceStartedAt == sequenceStart else { return }
+                    if downloadFirst {
                         self.log("GAP/BACKFILL (\(usedSource)): \(gapMinutes) min — downloading history")
-                        self.startHistoryDownload(overrideGapStart: gapStart)
+                        self.pauseLiveAndDownload(gapStart: gapStart)
                     } else {
-                        self.log("No gap (\(usedSource), \(gapMinutes) min) — starting realtime HR...")
-                        self.startRealtimeStreaming()
+                        self.log("GAP/BACKFILL (\(usedSource)): \(gapMinutes) min — live pulse first, history next")
                     }
                 }
             }
         }
+    }
+
+    /// Pulse and upload only, before the handshake has run.
+    private func startLivePulse() {
+        guard let p = peripheral, let c = cmdToStrap else { return }
+        p.writeValue(WhoopProtocol.startHRPacket(), for: c, type: .withResponse)
+        liveResumedAt = Date()
+        DispatchQueue.main.async { self.connectionState = .streaming }
+        startPushTimer()
     }
 
     private func startRealtimeStreaming() {
@@ -1892,6 +2054,15 @@ class BLEManager: NSObject, ObservableObject {
                 since: Date().addingTimeInterval(-self.historyAcceptDepth),
                 until: self.manualBackfillWindowEnd
             )
+            guard let existing else {
+                self.isManualBackfillMode = false
+                DispatchQueue.main.async {
+                    self.manualBackfillState = "failed"
+                    self.manualBackfillResult = "Couldn't reach the server. Try again when you're online."
+                    self.manualBackfillProgress = ""
+                }
+                return
+            }
             self.manualBackfillExistingMinutes = existing
             let floor = Int(self.manualBackfillWindowStart.timeIntervalSince1970)
             let gapsMinutes = (72 * 60) - existing.filter { $0 >= floor }.count
@@ -1944,11 +2115,10 @@ class BLEManager: NSObject, ObservableObject {
         log("History request (bare CMD 22) sent [\(trigger)] — waiting for strap…")
     }
 
-    private func startHistoryDownload(overrideGapStart: Date? = nil, chunkRecords: Int? = nil) {
+    private func startHistoryDownload(overrideGapStart: Date?, chunkRecords: Int?, covered: Set<Int>) {
         drainChunkRecords = chunkRecords ?? historyChunkRecords
-        guard peripheral != nil, cmdToStrap != nil else {
+        guard let p = peripheral, let c = cmdToStrap else {
             log("History download skipped — no peripheral/char")
-            startRealtimeStreaming()
             return
         }
 
@@ -1977,56 +2147,28 @@ class BLEManager: NSObject, ObservableObject {
             self.historySyncProgress = "Requesting history..."
         }
 
-        // Pre-fetch the dedup set BEFORE asking the strap for history. Avoids
-        // a race where the strap responds before our async fetch completes.
-        // (manualBackfillExistingMinutes is shared with the manual flow but
-        // isManualBackfillMode is false here so the finalizer treats it as auto.)
-        Task { [weak self] in
-            guard let self else { return }
-            // Must cover the same depth the finalizer now accepts (14 days), not just
-            // the gap window. A dedup set narrower than the accept window would let
-            // already-stored minutes re-upload as duplicates.
-            let existing = await self.supabase.fetchMinutesWithData(
-                since: Date().addingTimeInterval(-self.historyAcceptDepth),
-                until: self.gapEndTime
-            )
-            self.manualBackfillExistingMinutes = existing
-            self.supabase.pushDebugLog(key: "history_sync_dedup_set", value: "trigger=auto-reconnect minutes_with_data=\(existing.count) gap_min=\(gapMinutes)")
-            self.log("Auto-sync: \(existing.count) of \(gapMinutes) minutes already covered, will dedup against this")
-
-            // Now safe to send the request — finalizer has a populated dedup set
-            self.supabase.pushDebugLog(key: "history_sync_request_sent", value: "trigger=auto-reconnect gap_min=\(gapMinutes) start=\(self.gapStartTime.timeIntervalSince1970) end=\(self.gapEndTime.timeIntervalSince1970)")
-
-            // Timeout watchdog — set up here so it doesn't fire before we even sent
-            self.armHistorySyncTimeout(trigger: "auto-reconnect")
-
-            self.bleQueue.async {
-                guard let p = self.peripheral, let c = self.cmdToStrap else {
-                    self.log("Auto-sync: peripheral disappeared before send — bailing")
-                    self.isDownloadingHistory = false
-                    DispatchQueue.main.async { self.isHistorySyncing = false }
-                    self.bleQueue.async { self.startRealtimeStreaming() }
-                    return
-                }
-                // v113 — preamble-ordered request (CMD 7→35→10→22) replaces the bare
-                // CMD 22 that raced the hello handshake on firmware 41.x.
-                self.sendHistoryRequestWithPreamble(p, c, trigger: "auto-reconnect")
-            }
-        }
+        // Shared with the manual flow; isManualBackfillMode is false here, so the finalizer treats it as auto.
+        manualBackfillExistingMinutes = covered
+        supabase.pushDebugLog(key: "history_sync_dedup_set", value: "trigger=auto-reconnect minutes_with_data=\(covered.count) gap_min=\(gapMinutes)")
+        supabase.pushDebugLog(key: "history_sync_request_sent", value: "trigger=auto-reconnect gap_min=\(gapMinutes) start=\(gapStartTime.timeIntervalSince1970) end=\(gapEndTime.timeIntervalSince1970)")
+        armHistorySyncTimeout(trigger: "auto-reconnect")
+        sendHistoryRequestWithPreamble(p, c, trigger: "auto-reconnect")
     }
 
-    /// One-shot 120s history watchdog, on bleQueue rather than the main runloop.
+    /// One-shot stall watchdog, on bleQueue rather than the main runloop.
     /// A main-runloop Timer is frozen while the app is suspended, so a background
     /// sync that stalled never finalized — and since startRealtimeStreaming() is
     /// only reached from the finalizer, live HR was lost for the whole connection.
     private func armHistorySyncTimeout(trigger: String) {
         historySyncTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-        timer.schedule(deadline: .now() + 120)
+        let stall = HistoryTurn.stallSeconds(batches: historyBatchCount)
+        timer.schedule(deadline: .now() + stall)
         timer.setEventHandler { [weak self] in
             guard let self, self.isDownloadingHistory else { return }
-            self.log("History download TIMEOUT after 120s [\(trigger)] — \(self.historyBuffer.count) records received")
-            self.historyBacklogPending = false
+            self.log("History download TIMEOUT after \(Int(stall))s [\(trigger)] — \(self.historyBuffer.count) records received")
+            // With nothing moved the 45 min drain asks again later.
+            self.historyBacklogPending = HistoryTurn.keepsBacklogAfterStall(batches: self.historyBatchCount)
             self.supabase.pushDebugLog(
                 key: "history_sync_timeout",
                 value: "trigger=\(trigger) records_buffered=\(self.historyBuffer.count) batches=\(self.historyBatchCount)"
@@ -2060,7 +2202,10 @@ class BLEManager: NSObject, ObservableObject {
         // while the upload async-runs in the background.
         bleQueue.async { self.startRealtimeStreaming() }
         finishHistoryWithDedup(trigger: trigger)
-        bleQueue.async { self.uploadV25Outbox() }
+        bleQueue.async {
+            self.uploadV25Outbox()
+            self.uploadRecordOutbox()
+        }
     }
 
     /// Shared finalizer for both auto-reconnect and manual-72h paths.
@@ -2078,7 +2223,22 @@ class BLEManager: NSObject, ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            defer { self.bleQueue.async { self.historyUploadInFlight = false } }
+            defer {
+                self.bleQueue.async {
+                    self.historyUploadInFlight = false
+                    guard self.historyBacklogPending else {
+                        // 10 min or more came back: scores on screen are older than the data now.
+                        if self.historyUploadedSinceDrain >= 600 {
+                            DispatchQueue.main.async { NotificationCenter.default.post(name: .strapHistoryCaughtUp, object: nil) }
+                        }
+                        self.historyUploadedSinceDrain = 0
+                        return
+                    }
+                    self.bleQueue.asyncAfter(deadline: .now() + HistoryTurn.liveSeconds(sleeping: false)) { [weak self] in
+                        self?.considerHistoryDrain()
+                    }
+                }
+            }
 
             let nowUnix = Int(Date().timeIntervalSince1970)
             // The accept window is the strap's whole ring depth, NOT the gap window.
@@ -2240,6 +2400,7 @@ class BLEManager: NSObject, ObservableObject {
             }
 
             let result = await self.supabase.pushBackfillBatch(records: dedupedRecords)
+            self.bleQueue.async { self.historyUploadedSinceDrain += result.uploaded }
             if result.failed == 0 { self.clearPendingHistory(ifGen: pendingGen) } else { self.bleQueue.async { self.historyUploadFailedAt = Date() } }
             self.supabase.pushDebugLog(key: "history_sync_upload_result", value: "trigger=\(trigger) uploaded=\(result.uploaded) failed=\(result.failed)")
 
@@ -2305,6 +2466,9 @@ class BLEManager: NSObject, ObservableObject {
         if packet.seq == 25 && packet.data.count == 73 {
             captureV25(packet.data)
             return
+        }
+        if StrapRecordFile.isRecord(version: packet.seq, count: packet.data.count) {
+            historyRecordBytes.append(packet.data)
         }
 
         // Parse the record — we only need HR and RR values
@@ -2374,6 +2538,7 @@ class BLEManager: NSObject, ObservableObject {
             // aborted instead (CMD 20, read-only), so nothing can be thrown away
             // that we never got.
             persistV25()
+            persistRecords()
             let deliveredThisBatch = historyBuffer.count - historyBatchStartTotal
             let packetsThisBatch = historyBatchKinds.values.reduce(0, +)
             let kinds = historyBatchKinds.sorted { $0.key < $1.key }.map { "t\($0.key):\($0.value)" }.joined(separator: ",")
@@ -2501,15 +2666,18 @@ class BLEManager: NSObject, ObservableObject {
     @discardableResult
     private func writeStrapHaptic(
         patternId: UInt8,
+        loops: UInt8? = nil,
         reason: StrapHapticReason,
-        allowPartnerTouch: Bool = false,
+        explicitlyAllowed: Bool = false,
         caller: String = #function
     ) -> Bool {
         guard StrapHapticGate.decide(
             reason: reason,
             allowNapWake: Self.napWakeHapticEnabled,
-            allowPartnerTouch: reason == .partnerTouch && allowPartnerTouch
-        ) else {
+            allowPartnerTouch: explicitlyAllowed,
+            allowTapConfirm: explicitlyAllowed,
+            allowPresetTest: explicitlyAllowed
+        ), let packet = StrapHapticGate.packet(reason: reason, patternId: patternId, loops: loops) else {
             log("HAPTIC BLOCKED: reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
             evt("haptic_blocked", "reason=\(reason.rawValue) pattern=\(patternId) caller=\(caller)")
             return false
@@ -2518,8 +2686,9 @@ class BLEManager: NSObject, ObservableObject {
             log("Cannot run haptics — not connected (reason=\(reason.rawValue))")
             return false
         }
-        log("HAPTIC SENT: reason=\(reason.rawValue) pattern=\(patternId) (CMD 79)")
-        p.writeValue(WhoopProtocol.runHapticsPacket(patternId: patternId), for: c, type: .withResponse)
+        log("HAPTIC SENT: reason=\(reason.rawValue) pattern=\(patternId) loops=\(loops.map(String.init) ?? "strap default") (CMD 79)")
+        p.writeValue(packet, for: c, type: .withResponse)
+        endHistoryChunk(reason: "strap_buzz")
         return true
     }
 
@@ -2565,6 +2734,7 @@ class BLEManager: NSObject, ObservableObject {
                 bleQueue.asyncAfter(deadline: .now() + Double(idx) * 0.1, execute: item)
             }
         }
+        endHistoryChunk(reason: "stop_buzz")
     }
 
     // MARK: - LED / Optical Experiments (SpO2 research)
@@ -3134,6 +3304,7 @@ extension BLEManager: CBCentralManagerDelegate {
                 value: "trigger=auto-reconnect records_buffered=\(bufferedAtDisconnect)"
             )
             historySyncTimer?.cancel(); historySyncTimer = nil
+            historyBacklogPending = true
             if bufferedAtDisconnect > 0 {
                 finishHistoryWithDedup(trigger: "auto-reconnect")
             }
@@ -3350,8 +3521,9 @@ extension BLEManager: CBPeripheralDelegate {
                     peripheral.readValue(for: char)
                     log("  >>> Reading Device Info: \(char.uuid.uuidString)")
                 }
-                // Subscribe to any notify characteristic for keep-alive
-                if char.properties.contains(.notify) {
+                // 2A37 is left out: it never sent one packet here, and beside the WHOOP channels it is reported to
+                // drop the link after about 5 s on this firmware (ryanbr/noop#1809).
+                if char.properties.contains(.notify), char.uuid != CBUUID(string: "2A37") {
                     peripheral.setNotifyValue(true, for: char)
                 }
             }
@@ -3974,17 +4146,15 @@ extension BLEManager: CBPeripheralDelegate {
 
             log("Worn: \(worn), Charging: \(charging), Serial: \(serial), FW: \(fwMajor).\(fwMinor), HW: 0x\(String(format: "%02X", hwRev))")
         } else if cmd == WhoopCommand.getAllHapticsPattern.rawValue {
-            // Parse list of available haptic pattern IDs
-            var patterns: [UInt8] = []
-            for i in 0..<packet.data.count {
-                patterns.append(packet.data[packet.data.startIndex + i])
-            }
+            let count = WhoopProtocol.parseHapticPresetCount(packet.data)
+            let hex = packet.data.map { String(format: "%02x", $0) }.joined()
+            let patterns = count.map { (0..<$0).map { UInt8($0) } } ?? []
             DispatchQueue.main.async {
                 self.availablePatterns = patterns
-                self.lastHapticResult = "Found \(patterns.count) patterns: \(patterns.map { String($0) }.joined(separator: ", "))"
+                self.lastHapticResult = count.map { "The strap has \($0) presets" } ?? "Unreadable preset reply \(hex)"
             }
-            log("Haptic patterns: \(patterns.map { String($0) }.joined(separator: ", "))")
-            supabase.pushDebugLog(key: "haptic_patterns", value: "count=\(patterns.count) ids=[\(patterns.map { String($0) }.joined(separator: ","))]")
+            log("Haptic presets: \(count.map(String.init) ?? "?") raw=\(hex)")
+            supabase.pushDebugLog(key: "haptic_patterns", value: "count=\(count.map(String.init) ?? "?") raw=\(hex)")
         } else if cmd == WhoopCommand.runHapticsPattern.rawValue {
             DispatchQueue.main.async {
                 self.lastHapticResult = "Pattern running!"
@@ -4090,10 +4260,11 @@ extension BLEManager: CBPeripheralDelegate {
             supabase.pushWhoopEvent(type: "raw_data_off", rawBytes: packet.data)
         case WhoopEvent.hapticsFired.rawValue:
             eventName = "HAPTICS_FIRED"
-            supabase.pushWhoopEvent(type: "haptic_fired", rawBytes: packet.data)
+            noteBuzzStarted(packet.data)
         case WhoopEvent.hapticsTerminated.rawValue:
             eventName = "HAPTICS_TERMINATED"
-            supabase.pushWhoopEvent(type: "haptics_terminated", rawBytes: packet.data)
+            supabase.pushWhoopEvent(type: "haptics_terminated", rawBytes: packet.data, at: LoopBuzzWatch.rowTime(packet.data, now: Date()))
+            noteBuzzEnded(packet.data)
         case WhoopEvent.extendedBattery.rawValue:
             eventName = "EXTENDED_BATTERY"
             let parsed = WhoopProtocol.parseExtendedBattery(packet.data)
@@ -4191,33 +4362,45 @@ extension BLEManager: CBPeripheralDelegate {
 
     private func handleDoubleTap(_ packet: WhoopPacket) {
         let now = Date()
-        let quietUntilSnap = partnerMotorQuietUntilSnapshot()
         switch DoubleTapRouter.route(
             isDownloadingHistory: isDownloadingHistory,
             isAlarmRinging: isAlarmRinging,
             lastAlarmSilenceAt: doubleTapDebounce == .distantPast ? nil : doubleTapDebounce,
-            partnerMotorQuietUntil: quietUntilSnap,
+            tickQuietUntil: tickQuietUntil,
+            lastTapUnix: lastTapUnix,
             rawData: packet.data,
             now: now
         ) {
         case .dropHistoryReplay:
             log("Double tap ignored — history sync in progress (replayed event)")
+            let age = Int(now.timeIntervalSince1970) - Int(WhoopProtocol.parseDoubleTapTimestamp(packet.data, fallback: now))
+            if abs(age) < 60 { evt("tap_tick", "held=history_download age=\(age) saved=false") }
             return
         case .silenceRingingAlarm:
             stopAlarm(reason: "double_tap")
             doubleTapDebounce = now
+            lastTapUnix = WhoopProtocol.parseDoubleTapTimestamp(packet.data, fallback: now)
             return
         case .dropIgnoredTap(let ignoreReason):
             log("Double tap ignored — \(ignoreReason)")
+            evt("tap_tick", ignoreReason == "same_tap" ? "held=same_tap" : "held=\(ignoreReason) saved=false")
             return
         case .emitRawOnly(let strapUnix):
             let tapDate = Date(timeIntervalSince1970: TimeInterval(strapUnix))
-            log("RAW DOUBLE_TAP received (strap_unix=\(strapUnix), logging/haptic/notification disabled)")
+            log("RAW DOUBLE_TAP received (strap_unix=\(strapUnix))")
+            lastTapUnix = strapUnix
+            // His answer came while her heart still buzzed: the second half is dropped, or it would read as a new heart.
+            if let until = partnerMotorQuietUntilSnapshot(), now < until {
+                cancelPartnerTouchSequence(stopMotor: false)
+                evt("partner_touch_answered", "during=true")
+            }
+            // Writes the tap to disk before it returns, so the buzz never confirms a tap that a crash could still lose.
             supabase.pushWhoopEvent(
                 type: "double_tap",
                 data: ["strap_unix": Int(strapUnix), "hr": heartRate, "is_worn": isWorn],
                 rawBytes: packet.data
             )
+            confirmTap(strapUnix: strapUnix, strapAt: LoopBuzzWatch.strapTime(packet.data), now: now)
             let rawCopy = packet.data
             let hrSnap = heartRate
             let wornSnap = isWorn
@@ -4236,6 +4419,152 @@ extension BLEManager: CBPeripheralDelegate {
                     ]
                 )
             }
+        }
+    }
+
+    /// One short buzz: the tap was registered and saved. It says nothing about who saw it.
+    private func confirmTap(strapUnix: UInt32, strapAt: Double?, now: Date) {
+        let preset = Self.activeTapTickPreset
+        let sleep = wristSleep.state(at: now)
+        let age = now.timeIntervalSince1970 - Double(strapUnix)
+        if let held = TapTick.heldReason(
+            preset: preset,
+            tapAge: age,
+            gate: evaluateLocalPartnerTouchGate(now: now, downloading: isDownloadingHistory),
+            sleep: sleep,
+            appActive: appIsActive,
+            sinceLastTick: lastTapTickAt.map { now.timeIntervalSince($0) }
+        ) {
+            evt("tap_tick", "held=\(held) sleep=\(sleep.rawValue) age=\(Int(age)) saved=true")
+            return
+        }
+        guard let preset else { return }
+        tickQuietUntil = now.addingTimeInterval(TapTick.quietSec)
+        tickTapAt = strapAt
+        guard sendLoopBuzz(patternId: preset, loops: TapTick.loops, reason: .tapConfirm) else {
+            tickQuietUntil = .distantPast
+            evt("tap_tick", "held=not_written sleep=\(sleep.rawValue) saved=true")
+            return
+        }
+        lastTapTickAt = now
+        evt("tap_tick", "sent preset=\(preset) sleep=\(sleep.rawValue) saved=true")
+    }
+
+    private static var activeTapTickPreset: UInt8? {
+        let d = UserDefaults.standard
+        guard d.string(forKey: tapTickTooLongKey) != appBuild else { return nil }
+        return UInt8(exactly: d.object(forKey: tapTickPresetKey) as? Int ?? 0)
+    }
+
+    private func sendLoopBuzz(patternId: UInt8, loops: UInt8, reason: StrapHapticReason) -> Bool {
+        partnerTouchLock.lock()
+        let id = loopBuzzWatch.noteSent(reason: reason, patternId: patternId, loops: loops, at: Date())
+        partnerTouchLock.unlock()
+        guard writeStrapHaptic(patternId: patternId, loops: loops, reason: reason, explicitlyAllowed: true) else {
+            partnerTouchLock.lock()
+            loopBuzzWatch.reset()
+            partnerTouchLock.unlock()
+            return false
+        }
+        // A net, not the way a buzz ends: one loop of preset 1 runs for about 8 s, and a strap that ignores the loop
+        // count would run 11 s. An alarm that starts meanwhile cancels it.
+        let net = DispatchWorkItem { [weak self] in
+            guard let self, !self.isAlarmRinging else { return }
+            self.partnerTouchLock.lock()
+            let running = self.loopBuzzWatch.waitsForEnd(of: id)
+            self.partnerTouchLock.unlock()
+            if running { self.forceStopHaptics() }
+        }
+        partnerTouchLock.lock()
+        partnerTouchWorkItems.append(net)
+        partnerTouchLock.unlock()
+        bleQueue.asyncAfter(wallDeadline: .now() + 3, execute: net)
+        return true
+    }
+
+    private func noteBuzzStarted(_ data: Data) {
+        partnerTouchLock.lock()
+        let row = loopBuzzWatch.rowData(data, tapAt: tickTapAt)
+        let more = loopBuzzWatch.fired(data)
+        partnerTouchLock.unlock()
+        supabase.pushWhoopEvent(type: "haptic_fired", data: row, rawBytes: data, at: LoopBuzzWatch.rowTime(data, now: Date()))
+        guard let more else { return }
+        if more.reason != .partnerTouch { tickQuietUntil = max(tickQuietUntil, Date().addingTimeInterval(TapTick.quietIfLongSec)) }
+        evt("loop_buzz_wrong", "reason=\(more.reason.rawValue) strap_loops=\(more.loops)")
+    }
+
+    private func noteBuzzEnded(_ data: Data) {
+        partnerTouchLock.lock()
+        let length = loopBuzzWatch.ended(data)
+        partnerTouchLock.unlock()
+        guard let length else { return }
+        if length.reason != .partnerTouch { tickQuietUntil = Date().addingTimeInterval(TapTick.afterEndSec) }
+        let sec = String(format: "%.2f", length.seconds)
+        evt("loop_buzz_end", "reason=\(length.reason.rawValue) preset=\(length.patternId) loops=\(length.loops) seconds=\(sec) stopped=\(length.stopped)")
+        let tooLong = length.seconds > TapTick.tooLongSec
+        if length.reason == .tapConfirm && tooLong { switchTapTickOff(why: "the strap buzzed \(sec) s") }
+        guard length.reason == .presetTest else { return }
+        let id = Int(length.patternId)
+        let label = tooLong && length.stopped ? "over 3 s" : String(format: "%.1f s", length.seconds)
+        DispatchQueue.main.async {
+            self.tapPresetLengths[id] = label
+            guard tooLong, self.tapTickPreset == id else { return }
+            self.saveTapPreset(self.presetBeforeTest == id ? 0 : self.presetBeforeTest)
+            self.tapTickNote = "Preset \(id) is too long for a tap. Your buzz is \(self.tapTickPreset < 0 ? "off" : "preset \(self.tapTickPreset)") again."
+        }
+    }
+
+    private func switchTapTickOff(why: String) {
+        UserDefaults.standard.set(Self.appBuild, forKey: Self.tapTickTooLongKey)
+        evt("tap_tick_off", why)
+        DispatchQueue.main.async {
+            self.tapTickPreset = -1
+            self.tapTickNote = "Switched off: \(why)."
+        }
+    }
+
+    private func saveTapPreset(_ id: Int) {
+        UserDefaults.standard.set(id, forKey: Self.tapTickPresetKey)
+        UserDefaults.standard.removeObject(forKey: Self.tapTickTooLongKey)
+        tapTickPreset = id
+    }
+
+    /// From the card: play one preset once and make it the buzz after a double tap. -1 switches it off.
+    func pickTapPreset(_ id: Int) {
+        if tapTickPreset != id { presetBeforeTest = tapTickPreset }
+        saveTapPreset(id)
+        tapTickNote = ""
+        evt("tap_tick_choice", "preset=\(id)")
+        guard let preset = UInt8(exactly: id), TapTick.presets.contains(preset) else { return }
+        bleQueue.async { [weak self] in self?.playTapPreset(preset) }
+    }
+
+    private func playTapPreset(_ preset: UInt8) {
+        let now = Date()
+        let gate = evaluateLocalPartnerTouchGate(now: now, downloading: isDownloadingHistory)
+        guard gate == .allowed, partnerMotorQuietUntilSnapshot().map({ now >= $0 }) ?? true else {
+            let why = Self.presetHeldText(gate)
+            evt("preset_test_held", gate.rawValue)
+            DispatchQueue.main.async { self.tapTickNote = why }
+            return
+        }
+        tickQuietUntil = now.addingTimeInterval(4)
+        guard sendLoopBuzz(patternId: preset, loops: TapTick.loops, reason: .presetTest) else {
+            tickQuietUntil = .distantPast
+            return
+        }
+    }
+
+    private static func presetHeldText(_ gate: PartnerTouchBlockReason) -> String {
+        switch gate {
+        case .notStreaming:        return "Not played, the strap isn't connected."
+        case .strapOffWrist:       return "Not played, put the strap on first."
+        case .historySyncing:      return "Not played, the strap is sending old data. Try again in a minute."
+        case .alarmRinging:        return "Not played while an alarm rings."
+        case .napActive:           return "Not played while a nap runs."
+        case .workoutActive:       return "Not played during a workout."
+        case .missingOrStalePulse: return "Not played, no live pulse yet. Try again in a moment."
+        default:                   return "Not played, the strap is busy. Try again."
         }
     }
 
@@ -5351,7 +5680,8 @@ extension BLEManager: CBPeripheralDelegate {
         Task { [weak self] in await self?.refreshNapStatus() }
     }
 
-    private func evaluateLocalPartnerTouchGate(now: Date = Date()) -> PartnerTouchBlockReason {
+    /// downloading: a tick only has to wait for the download itself, a heart also for the upload behind it.
+    private func evaluateLocalPartnerTouchGate(now: Date = Date(), downloading: Bool? = nil) -> PartnerTouchBlockReason {
         let manualOrOptical = manualActivityType != nil || opticalModeActive
         return PartnerTouchGate.evaluateLocalPreconditions(
             isStreaming: connectionState == .streaming,
@@ -5359,7 +5689,7 @@ extension BLEManager: CBPeripheralDelegate {
             isWorn: isWorn,
             heartRate: lastLivePulseBpm,
             lastPulseAt: lastLivePulseAt,
-            isDownloadingHistory: isDownloadingHistory || isHistorySyncing || historyUploadInFlight,
+            isDownloadingHistory: downloading ?? (isDownloadingHistory || isHistorySyncing || historyUploadInFlight),
             isAlarmRinging: isAlarmRinging || isNapAlarmRinging,
             isNapActive: napArmed || activeNap != nil || isNapAlarmRinging,
             isWorkoutActive: LiveWorkout.isOn || manualOrOptical,
@@ -5378,6 +5708,7 @@ extension BLEManager: CBPeripheralDelegate {
         let items = partnerTouchWorkItems
         partnerTouchWorkItems.removeAll()
         partnerMotorQuietUntil = .distantPast
+        loopBuzzWatch.reset()
         partnerTouchLock.unlock()
         items.forEach { $0.cancel() }
         if stopMotor { forceStopHaptics() }
@@ -5458,13 +5789,18 @@ extension BLEManager: CBPeripheralDelegate {
             evt("partner_touch_suppressed", "reason=\(verdict.rawValue) kind=\(touch.kind.rawValue)")
             return
         }
-        let windows = touch.kind.pulseWindows
-        guard let first = windows.first else { return }
+        // Not acknowledged yet, so the server hands the same heart out again a few seconds later.
+        guard now >= tickQuietUntil else {
+            evt("partner_touch_suppressed", "reason=tick_motor_active kind=\(touch.kind.rawValue)")
+            return
+        }
+        let bursts = touch.kind.bursts
+        guard let first = bursts.first else { return }
         cancelPartnerTouchSequence(stopMotor: false)
         partnerTouchLock.lock()
         partnerMotorQuietUntil = now.addingTimeInterval(touch.kind.selfMotorQuietSec)
         partnerTouchLock.unlock()
-        guard writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true) else {
+        guard sendLoopBuzz(patternId: 0, loops: first.loops, reason: .partnerTouch) else {
             partnerTouchLock.lock()
             partnerMotorQuietUntil = .distantPast
             partnerTouchLock.unlock()
@@ -5474,28 +5810,26 @@ extension BLEManager: CBPeripheralDelegate {
         evt("partner_touch_buzzed", "kind=\(touch.kind.rawValue) id=\(touch.id.prefix(8))")
         Task { [weak self] in await self?.acknowledgePartnerTouchDelivered(id: touch.id) }
 
-        func scheduleStep(after sec: Double, _ block: @escaping () -> Void) {
-            let item = DispatchWorkItem(block: block)
+        // Wall clock: the default clock stands still while the phone sleeps.
+        let startedAt = DispatchWallTime.now()
+        let began = Date()
+        for burst in bursts.dropFirst() {
+            let plannedAt = began.addingTimeInterval(burst.start)
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let late = Date().timeIntervalSince(plannedAt)
+                let gate = self.evaluateLocalPartnerTouchGate(now: Date())
+                guard PartnerTouchKind.stillFits(plannedAt: plannedAt, now: Date()), gate == .allowed else {
+                    self.evt("partner_touch_half_dropped", "kind=\(touch.kind.rawValue) late=\(String(format: "%.1f", late)) gate=\(gate.rawValue)")
+                    self.cancelPartnerTouchSequence(stopMotor: false)
+                    return
+                }
+                _ = self.sendLoopBuzz(patternId: 0, loops: burst.loops, reason: .partnerTouch)
+            }
             partnerTouchLock.lock()
             partnerTouchWorkItems.append(item)
             partnerTouchLock.unlock()
-            bleQueue.asyncAfter(deadline: .now() + sec, execute: item)
-        }
-
-        scheduleStep(after: first.stop) { [weak self] in
-            self?.forceStopHaptics()
-        }
-        for w in windows.dropFirst() {
-            scheduleStep(after: w.start) { [weak self] in
-                guard let self, self.evaluateLocalPartnerTouchGate(now: Date()) == .allowed else {
-                    self?.cancelPartnerTouchSequence(stopMotor: true)
-                    return
-                }
-                _ = self.writeStrapHaptic(patternId: 0, reason: .partnerTouch, allowPartnerTouch: true)
-            }
-            scheduleStep(after: w.stop) { [weak self] in
-                self?.forceStopHaptics()
-            }
+            bleQueue.asyncAfter(wallDeadline: startedAt + burst.start, execute: item)
         }
     }
 
@@ -5795,6 +6129,10 @@ extension BLEManager: CBPeripheralDelegate {
                 JogZoneCoach.shared.feed(Int(reading.heartRate))
                 GymRestCoach.shared.feed(Int(reading.heartRate))
                 pollActiveNapIfNeeded()
+                if wristSleep.add(hr: Int(reading.heartRate), hasBeats: !reading.rrIntervals.isEmpty, at: Date()),
+                   let d = try? JSONEncoder().encode(wristSleep) {
+                    UserDefaults.standard.set(d, forKey: Self.wristSleepKey)
+                }
                 pollPartnerTouchIfNeeded()
                 sampleRSSI()
                 healthEngine.updateStrain(hr: Int(reading.heartRate))
