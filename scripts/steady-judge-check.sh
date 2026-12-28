@@ -108,6 +108,7 @@ code "$LOC" | has 'func saveLocations' || fail "LocationReporter moved, its guar
 START=$(code "$LOC" | awk '/^    func start\(\)/{p=1} /^    func turn\(on/{p=0} p')
 echo "$START" | has 'guard isOn, authStatus == .authorizedAlways else { return }' || fail "location starts without his switch or without Always"
 [ "$(echo "$START" | grep -c 'requestLocation\|startUpdatingLocation\|allowsBackgroundLocationUpdates')" = "0" ] || fail "location runs all the time, that eats the battery"
+code "$LOC" | has 'guard Keychain.set(' || fail "home counts as set although the phone did not keep it"
 echo "ok   static guard: a location wake-up only writes a place"
 
 OUT=$(mktemp -d)

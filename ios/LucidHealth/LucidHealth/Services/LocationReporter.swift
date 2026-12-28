@@ -213,7 +213,10 @@ final class LocationReporter: NSObject, ObservableObject, CLLocationManagerDeleg
             problem = "Fix too rough (±\(Int(fix.horizontalAccuracy)) m). Try again near a window."
             return
         }
-        Keychain.set("\(fix.coordinate.latitude),\(fix.coordinate.longitude)", for: Keys.centre)
+        guard Keychain.set("\(fix.coordinate.latitude),\(fix.coordinate.longitude)", for: Keys.centre) else {
+            problem = "Home could not be saved on this phone. Try again."
+            return
+        }
         UserDefaults.standard.set("back", forKey: Keys.side)
         let now = Date()
         UserDefaults.standard.set(now, forKey: Keys.homeSetAt)
@@ -394,7 +397,8 @@ final class LocationReporter: NSObject, ObservableObject, CLLocationManagerDeleg
         turn(on: true)
         for _ in 0..<20 where authStatus != .authorizedAlways { try? await Task.sleep(for: .seconds(0.5)) }
         await setHomeHere()
-        LucidScreen.trace("location home \(homeSetAt == nil ? "not set: \(problem ?? "no reason")" : "set") auth=\(authStatus.rawValue)")
+        let circles = await currentMonitor().identifiers.count
+        LucidScreen.trace("location home \(homeSetAt == nil ? "not set: \(problem ?? "no reason")" : "set") auth=\(authStatus.rawValue) circles=\(circles)")
     }
 
     // MARK: Storage
@@ -425,12 +429,12 @@ final class LocationReporter: NSObject, ObservableObject, CLLocationManagerDeleg
             [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
         }
 
-        static func set(_ value: String, for account: String) {
+        static func set(_ value: String, for account: String) -> Bool {
             SecItemDelete(query(account) as CFDictionary)
             var add = query(account)
             add[kSecValueData as String] = Data(value.utf8)
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(add as CFDictionary, nil)
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
         }
 
         static func get(_ account: String) -> String? {
