@@ -49,6 +49,7 @@ final class AppModel {
     var making: Making?
     var sent: (presses: [[Double]], until: Date)?
     var sending = false
+    @ObservationIgnored private var staying = UIBackgroundTaskIdentifier.invalid
     var note: (text: String, until: Date)?
     var waves: [(at: Date, len: Double)] = []   // rings leaving the heart, one for every press
     var back: Date?                       // rings coming home
@@ -202,14 +203,22 @@ final class AppModel {
         queue = p
         guard !sending else { return }
         sending = true
+        stay()
         Task {
-            defer { sending = false }
+            defer { sending = false; leave() }
             while let next = queue { queue = nil; await carry(next) }
         }
+    }
+    // She presses and puts the phone away: iOS would stop the app before the heart is out, so it asks for the time
+    private func stay() { staying = UIApplication.shared.beginBackgroundTask(withName: "heart") { [weak self] in self?.leave() } }
+    private func leave() {
+        guard staying != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(staying); staying = .invalid
     }
     // One heart in 10 seconds: a quick second one waits its turn here instead of getting lost
     private func carry(_ p: [[Double]]) async {
         guard let key else { return }
+        let pressed = Date()
         do {
             for again in [false, true] {
                 let n = try await Door.touch(key, p)
@@ -220,6 +229,7 @@ final class AppModel {
                 let left = 10.5 - (n.at - (n.heart?.sentAt.timeIntervalSince1970 ?? 0))
                 guard !again, left > 0 else { sent = nil; say("Give it a moment"); startNow(); return }
                 try await Task.sleep(for: .seconds(left))
+                guard Date().timeIntervalSince(pressed) < 60 else { sent = nil; return }   // the app slept: no heart hours later
             }
         } catch {
             sent = nil
