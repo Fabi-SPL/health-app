@@ -40,7 +40,7 @@ try {
     }
     if (build?.attributes.processingState !== 'VALID') throw new Error(`build ${b} is still not ready`)
     console.log('build', b, 'is ready')
-    const news = (await api('GET', `/v1/builds/${build.id}/betaBuildLocalizations`)).data.find(x => x.attributes.locale === 'en-US'), whatsNew = 'Tap his heart in all three ways and watch what comes back. Set the rough night ping to a time that suits you.'
+    const news = (await api('GET', `/v1/builds/${build.id}/betaBuildLocalizations`)).data.find(x => x.attributes.locale === 'en-US'), whatsNew = 'New: hold his heart and his wrist buzzes about as long as you hold it. Tap it a few times and he feels every tap.'
     if (news) await api('PATCH', `/v1/betaBuildLocalizations/${news.id}`, { data: { type: 'betaBuildLocalizations', id: news.id, attributes: { whatsNew } } })
     else await api('POST', '/v1/betaBuildLocalizations', { data: { type: 'betaBuildLocalizations', attributes: { locale: 'en-US', whatsNew }, relationships: { build: { data: { type: 'builds', id: build.id } } } } })
     const out = (await api('GET', `/v1/apps/${a}/betaGroups`)).data.filter(g => !g.attributes.isInternalGroup)
