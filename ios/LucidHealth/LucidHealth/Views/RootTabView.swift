@@ -51,6 +51,11 @@ struct RootTabView: View {
                 NavigationStack { DiagnosticsView(bleManager: bleManager) }
                     .environmentObject(bleManager)
                     .lucidRendered(.strapBuzz)
+            } else if LucidScreen.current == .location {
+                ScrollView { LocationCard().padding(16) }
+                    .background(V3.sheet)
+                    .lucidRendered(.location)
+                    .task { await LocationReporter.shared.runLiveDemo() }
             } else {
                 NavigationStack { SettingsView() }
                     .environmentObject(bleManager)
@@ -61,7 +66,7 @@ struct RootTabView: View {
             modeStore.start(engine: bleManager.healthEngine)
             maybeShowWindDown(modeStore.current)
             switch LucidScreen.current {
-            case .settings, .strapBuzz:
+            case .settings, .strapBuzz, .location:
                 try? await Task.sleep(for: .seconds(1.5))
                 showSettingsShot = true
             default:

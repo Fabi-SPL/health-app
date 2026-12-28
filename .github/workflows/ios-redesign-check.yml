@@ -225,6 +225,13 @@ jobs:
             fi
             grep -h "\[Screen\]" "applogs/$NAME.log" 2>/dev/null | tail -25 || true
           }
+          location_shots() {
+            shoot 21-location location 12
+            SIMCTL_CHILD_LOCATION_DEMO=ask shoot 21a-location-ask location 12
+            SIMCTL_CHILD_LOCATION_DEMO=asked shoot 21b-location-while-using location 12
+            SIMCTL_CHILD_LOCATION_DEMO=denied shoot 21c-location-denied location 12
+            SIMCTL_CHILD_LOCATION_DEMO=off shoot 21d-location-off location 12
+          }
           if [ "$REACHABLE" != "1" ]; then
             # No server: the mock screens are the real check; Today, Health and Strain only show their empty layout.
             EXTRA="-LucidOffline"
@@ -248,6 +255,7 @@ jobs:
             shoot 03-strain strain 15 soft
             shoot 04-insights insights 15 soft
             shoot 20-strap-buzz strap-buzz 15
+            location_shots
             xcrun simctl ui "$UDID" appearance light
             shoot 15l-activities-light activities 15
             shoot 16l-activity-route-light activity-route 20
@@ -263,6 +271,8 @@ jobs:
             shoot 08-today-light today 15 soft
             shoot 08g-nap-armed-light nap-armed 15 soft
             shoot 20l-strap-buzz-light strap-buzz 15
+            shoot 21l-location-light location 12
+            SIMCTL_CHILD_LOCATION_DEMO=denied shoot 21dl-location-denied-light location 12
             shoot 08c-health-light health 15 soft
             shoot 08d-strain-light strain 15 soft
             shoot 08f-insights-light insights 15 soft
@@ -292,6 +302,7 @@ jobs:
           shoot 19-live-ride live-ride 20
           shoot 19e-live-jog live-jog 20
           shoot 19f-live-gym live-gym 20
+          location_shots
           xcrun simctl ui "$UDID" appearance light
           shoot 08-today-light today-light 25
           shoot 08b-today-morning-light today-morning 25
@@ -309,6 +320,28 @@ jobs:
           shoot 19fl-live-gym-light live-gym 20
           fi
           ls -la shots
+
+          echo "=== Location: a simulated walk with the app in the background must give left and back ==="
+          # Nothing reaches a server: the -LucidScreen guard refuses every write, so the reports stay queued on the simulator.
+          WALK="$PWD/applogs/walk.log"
+          seen() { N=0; while ! grep -q "$1" "$WALK" 2>/dev/null && [ "$N" -lt "$2" ]; do sleep 3; N=$((N + 3)); done; grep -q "$1" "$WALK" 2>/dev/null && echo "ok   $1 after ${N}s" || { echo "MISSING $1 after ${N}s"; return 1; }; }
+          xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          xcrun simctl privacy "$UDID" grant location-always "$BUNDLE" || true
+          xcrun simctl location "$UDID" set 52.51630,13.37770
+          SIMCTL_CHILD_LOCATION_DEMO=live SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl launch --stdout="$WALK" --stderr="$WALK" "$UDID" "$BUNDLE" -LucidScreen location >/dev/null
+          WALKED=no
+          if seen "location home set" 90; then
+            xcrun simctl launch "$UDID" com.apple.Preferences >/dev/null 2>&1 || true
+            sleep 5
+            xcrun simctl location "$UDID" set 52.52500,13.36900
+            if seen "location left queued" 240; then
+              xcrun simctl location "$UDID" set 52.51630,13.37770
+              seen "location back queued" 240 && WALKED=yes
+            fi
+          fi
+          grep -h "location" "$WALK" | tail -20 || true
+          [ "$WALKED" = "yes" ] || echo "::warning::the simulated walk gave no left and back"
+
           if [ -n "$FAIL" ]; then
             echo "::error::blank, crashed or unrendered screens:$FAIL"
             ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i lucid | head

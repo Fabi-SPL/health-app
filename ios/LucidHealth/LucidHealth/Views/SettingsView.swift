@@ -35,7 +35,7 @@ struct SettingsView: View {
                     // Opt-in experiments. Discord and high-frequency broadcast share one card.
                     staggered(5) { SettingsGroupLabel(title: "Labs", icon: "flask.fill") }
                     staggered(6) { BroadcastCard() }
-                    staggered(6) { HomeCircleCard() }
+                    staggered(6) { LocationCard() }
 
                     // Strap and data plumbing: the "is the hardware working" instruments.
                     staggered(7) { SettingsGroupLabel(title: "Diagnostics", icon: "stethoscope") }
@@ -1324,80 +1324,87 @@ private struct PersonalizationCard: View {
     }
 }
 
-// MARK: - Home circle
-// Tells keled-home on his PC only "left" or "back". Where home is stays in this phone's Keychain.
+// MARK: - Location
 
-private struct HomeCircleCard: View {
-    @ObservedObject private var home = HomeCircle.shared
+struct LocationCard: View {
+    @ObservedObject private var place = LocationReporter.shared
 
-    private var locationLine: (String, Color) {
-        switch home.authStatus {
+    private var permission: (String, Color) {
+        switch place.authStatus {
         case .authorizedAlways: return ("Location: Always", V3.green)
-        case .authorizedWhenInUse: return ("Location: While Using, needs Always", V3.amber)
+        case .authorizedWhenInUse: return ("Location: While Using. Leaving is only noticed with Always.", V3.amber)
         case .denied, .restricted: return ("Location is off for Keled Health", V3.red)
         default: return ("Location not asked yet", V3.t2)
         }
     }
 
-    private var lastLine: String {
-        guard let r = home.lastReport else { return "No crossing yet" }
-        let word = r.kind == "left" ? "Left" : "Back"
-        let tail = r.delivered ? ", your PC has it" : (home.pendingCount > 0 ? ", waiting to send" : "")
-        return "\(word) at \(V3Format.hhmm(r.at))" + tail
+    private var homeLine: String {
+        guard let d = place.homeSetAt else { return "Home not set. Tap Set home here while you are in the flat." }
+        return "Home set \(d.formatted(date: .abbreviated, time: .omitted)), \(Int(LocationReporter.radius)) m circle"
     }
 
-    private var homeLine: String {
-        guard let d = home.homeSetAt else { return "Home not set" }
-        return "Home set \(d.formatted(date: .abbreviated, time: .omitted)), \(Int(HomeCircle.radius)) m circle"
+    private var lastLine: String {
+        guard let p = place.last else { return "No report yet" }
+        let what: String
+        switch p.kind {
+        case "left": what = "Left home"
+        case "back": what = "Back home"
+        default: what = p.city ?? "New place"
+        }
+        let day = Calendar.current.isDateInToday(p.at) ? "" : p.at.formatted(.dateTime.day().month(.abbreviated)) + ", "
+        let sent = place.pendingCount == 0 ? "saved" : "\(place.pendingCount) waiting to send"
+        return "\(what), \(day)\(V3Format.hhmm(p.at)), \(sent)"
     }
 
     var body: some View {
         V3Card {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Home circle").font(V3Font.text(20, .bold)).tracking(-0.6).foregroundStyle(V3.t1)
+            HStack {
+                Text("Location").font(V3Font.text(20, .bold)).tracking(-0.6).foregroundStyle(V3.t1)
                 Spacer()
-                SettingsChip(text: home.homeSetAt == nil ? "Off" : "On", color: home.homeSetAt == nil ? V3.t3 : V3.green)
+                V3Toggle(isOn: Binding(get: { place.isOn }, set: { place.turn(on: $0) }))
+                    .accessibilityLabel("Location")
             }
-            Text("Tells your PC only when you leave or come back. Where home is stays on this phone.")
+            Text("Saves where you are on your own server. Lamps, TV and Sonos switch off after you leave, and Juno knows where you are.")
                 .font(V3Font.text(13))
                 .foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 4)
 
-            SettingsRule().padding(.top, 14)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(home.linkHost.map { "Linked to \($0)" } ?? "Not linked to your PC yet")
-                Text(locationLine.0).foregroundStyle(locationLine.1)
-                Text(homeLine)
-                Text(lastLine)
-                if let p = home.problem { Text(p).foregroundStyle(V3.red) }
-            }
-            .font(V3Font.text(13))
-            .foregroundStyle(V3.t2)
-            .padding(.top, 12)
+            if place.isOn {
+                SettingsRule().padding(.top, 14)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(permission.0).foregroundStyle(permission.1)
+                    Text(homeLine)
+                    Text(lastLine)
+                    if let p = place.problem { Text(p).foregroundStyle(V3.red) }
+                }
+                .font(V3Font.text(13))
+                .foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
 
-            VStack(spacing: 10) {
-                PasteButton(payloadType: String.self) { strings in
-                    guard let s = strings.first else { return }
-                    Task { @MainActor in HomeCircle.shared.link(from: s) }
-                }
-                .buttonBorderShape(.capsule)
-                if home.authStatus != .authorizedAlways {
-                    V3Button(title: home.authStatus == .denied ? "Open Settings" : "Allow location: Always", symbol: "location.fill", secondary: true) {
-                        home.requestAlways()
+                VStack(spacing: 10) {
+                    if place.authStatus != .authorizedAlways {
+                        V3Button(title: place.authStatus == .notDetermined ? "Allow location" : "Set location to Always", symbol: "location.fill") {
+                            place.requestAlways()
+                        }
+                    }
+                    V3Button(title: place.busy ? "Finding you" : (place.homeSetAt == nil ? "Set home here" : "Move home here"),
+                             symbol: "house.fill", secondary: place.homeSetAt != nil || place.authStatus != .authorizedAlways) {
+                        Task { await place.setHomeHere() }
+                    }
+                    .disabled(place.busy || !canFix)
+                    .opacity(place.busy || !canFix ? 0.5 : 1)
+                    if place.pendingCount > 0 {
+                        V3Button(title: "Send now", symbol: "arrow.up.circle", secondary: true) {
+                            Task { await place.flush() }
+                        }
                     }
                 }
-                V3Button(title: home.busy ? "Finding you" : (home.homeSetAt == nil ? "Set home here" : "Move home here"), symbol: "house.fill") {
-                    Task { await home.setHomeHere() }
-                }
-                .disabled(home.busy || home.linkHost == nil)
-                .opacity(home.busy || home.linkHost == nil ? 0.5 : 1)
-                if home.pendingCount > 0 {
-                    V3Button(title: "Send now", symbol: "arrow.up.circle", secondary: true) {
-                        Task { await home.flush() }
-                    }
-                }
+                .padding(.top, 14)
             }
-            .padding(.top, 14)
         }
     }
+
+    private var canFix: Bool { place.authStatus == .authorizedAlways || place.authStatus == .authorizedWhenInUse }
 }
