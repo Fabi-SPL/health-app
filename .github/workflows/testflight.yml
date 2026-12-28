@@ -25,6 +25,10 @@ on:
         type: string
         default: 'macos-15'
 
+permissions:
+  contents: read
+  statuses: read
+
 jobs:
   testflight:
     runs-on: ${{ inputs.runner || vars.FABI_RUNNER || 'macos-15' }}
@@ -54,6 +58,20 @@ jobs:
           else
             echo "ready=true" >> $GITHUB_OUTPUT
           fi
+
+      # A push is not a release. After reading the tests, whoever checked the commit records it:
+      #   gh api repos/Fabi-SPL/health-app/statuses/<full sha> -f state=success -f context=keled-health/go -f description="who read what"
+      # Too late? Record it, then: gh run rerun <run id>
+      - name: Gate - a recorded GO for exactly this commit
+        if: steps.guard.outputs.ready == 'true' && (github.event_name != 'workflow_dispatch' || inputs.upload)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          GO=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status?per_page=100" -q '[.statuses[]|select(.context=="keled-health/go")][0]|"\(.state // "none") \(.description // "")"') || GO="unreadable"
+          case "$GO" in
+            success*) echo "ok   GO for $GITHUB_SHA: ${GO#success }" ;;
+            *) echo "::error::no GO recorded for $GITHUB_SHA (found: $GO). Nothing is uploaded. Record it, then rerun this run."; exit 1 ;;
+          esac
 
       - name: Require the injected app secrets too
         if: steps.guard.outputs.ready == 'true'
