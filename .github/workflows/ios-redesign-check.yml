@@ -14,6 +14,10 @@ on:
         description: GitHub macOS runner label
         type: string
         default: ''
+      only:
+        description: cold-start runs just the Release cold start, nothing else
+        type: string
+        default: ''
 
 concurrency:
   group: redesign-check-${{ github.ref }}
@@ -21,6 +25,7 @@ concurrency:
 
 jobs:
   screens:
+    if: inputs.only != 'cold-start'
     runs-on: ${{ inputs.runner || vars.FABI_RUNNER || 'macos-15' }}
     timeout-minutes: 100
 
@@ -360,9 +365,88 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
+      - name: Fail on a blank or crashed screen
+        if: env.SCREEN_FAIL == '1'
+        run: exit 1
+
+  # Its own job since 2026-12-28: one after the other the two took 98:46 of the 100 minutes, and a run cut off there reads as cancelled.
+  cold-start:
+    runs-on: ${{ inputs.runner || vars.FABI_RUNNER || 'macos-15' }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Can this runner reach the server
+        id: reach
+        env:
+          ANON: ${{ secrets.SUPABASE_ANON_KEY }}
+          BASE: ${{ vars.SUPABASE_URL || secrets.SUPABASE_URL }}
+        run: |
+          IP=$(curl -s -m 10 https://api.ipify.org || echo unknown)
+          echo "runner ip: $IP"
+          REACHED=0
+          for path in /auth/v1/health /rest/v1/; do
+            curl -s -o /dev/null -m 15 -H "apikey: $ANON" -w "$path http=%{http_code} connect=%{time_connect}s total=%{time_total}s\n" "$BASE$path" && REACHED=1 || echo "$path FAILED (curl exit $?)"
+          done
+          # 2026-10-08: the server stopped answering GitHub's macOS runners (13.105.117.x) after 11:50 UTC,
+          # and every screen came back empty. Stop here with the reason instead of 25 min of blank shots.
+          # 2026-10-09: the edge firewall now only answers home + tailnet, so this is the normal case.
+          # Still compile (the only build check without a Mac); only the screenshots need the server.
+          if [ "$REACHED" = "0" ]; then
+            echo "::warning::The Supabase server does not answer this runner ($IP). Mock screens only, server screens as empty layouts."
+            echo "reachable=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "reachable=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
+          xcodebuild -version
+
+      - name: Inject auth credentials + Supabase config
+        run: |
+          sed -i '' 's|static let prefilledEmail: String = "BUILD_EMAIL"|static let prefilledEmail: String = "${{ secrets.EE_TASKS_EMAIL }}"|' \
+            ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift
+          sed -i '' 's|static let prefilledPassword: String = "BUILD_PASSWORD"|static let prefilledPassword: String = "${{ secrets.EE_TASKS_PASSWORD }}"|' \
+            ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift
+          sed -i '' 's|"BUILD_SUPABASE_URL"|"${{ vars.SUPABASE_URL || secrets.SUPABASE_URL }}"|' \
+            ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift
+          sed -i '' 's|"BUILD_ANON_KEY"|"${{ secrets.SUPABASE_ANON_KEY }}"|' \
+            ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift
+          sed -i '' 's|"BUILD_USER_ID"|"${{ secrets.HERMES_USER_ID }}"|' \
+            ios/LucidHealth/LucidHealth/Services/SupabaseClient.swift
+          echo "Substitution applied."
+
+      - name: Pick an iPhone simulator
+        run: |
+          xcrun simctl list -j devices available > /tmp/devices.json
+          UDID=$(python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/devices.json"))["devices"]
+          rts = sorted([k for k in d if "iOS-26" in k], reverse=True)
+          prefs = ["iPhone 16 Pro", "iPhone 17 Pro", "iPhone 16", "iPhone 17"]
+          for p in prefs:
+              for rt in rts:
+                  for dev in d[rt]:
+                      if dev["name"] == p and dev.get("isAvailable", True):
+                          print(dev["udid"]); raise SystemExit
+          for rt in rts:
+              for dev in d[rt]:
+                  if dev["name"].startswith("iPhone"):
+                      print(dev["udid"]); raise SystemExit
+          PY
+          )
+          [ -n "$UDID" ] || { echo "ERROR: no iOS 26 iPhone simulator on this image"; xcrun simctl list runtimes; exit 1; }
+          echo "UDID=$UDID" >> $GITHUB_ENV
+          xcrun simctl list devices | grep "$UDID"
+
       # The phone gets the Release build, the screenshots use Debug. No picture here: this build carries the real login.
       - name: Release build, cold launch with a 20 h upload backlog
-        if: always() && steps.reach.outputs.reachable == '0' && env.UDID != ''
+        if: steps.reach.outputs.reachable == '0'
         working-directory: ios/LucidHealth
         run: |
           set -o pipefail
@@ -377,7 +461,8 @@ jobs:
           echo "ok   Release build done"
           APP=$(find $RUNNER_TEMP/DDR/Build/Products/Release-iphonesimulator -maxdepth 1 -name "LucidHealth.app" | head -1)
           [ -n "$APP" ] || { echo "::error::no Release .app built"; exit 1; }
-          xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b >/dev/null
           xcrun simctl install "$UDID" "$APP"
           DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data)
           Q="$DATA/Library/Application Support/lucid_offline_write_queue.jsonl"
@@ -423,7 +508,3 @@ jobs:
           CRASHES=$(find ~/Library/Logs/DiagnosticReports -name '*LucidHealth*' 2>/dev/null | wc -l | tr -d ' ' || true)
           [ "$CRASHES" = "0" ] || { echo "::error::$CRASHES crash report(s) from the Release build"; exit 1; }
           echo "ok   Release build: two cold launches, backlog kept, 0 crash reports"
-
-      - name: Fail on a blank or crashed screen
-        if: env.SCREEN_FAIL == '1'
-        run: exit 1
