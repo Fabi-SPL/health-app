@@ -468,6 +468,16 @@ class SupabaseClient {
         Task { await flushPendingDoubleTaps() }
     }
 
+    enum DoubleTapFate { case sent, waiting, lost }
+
+    func doubleTapFate(strapUnix: UInt32) -> DoubleTapFate {
+        Self.withDoubleTapIO {
+            let box = Self.sharedDoubleTapOutbox
+            if box.pending.contains(where: { $0.strapUnix == strapUnix }) { return .waiting }
+            return box.deliveredStrapUnix.contains(strapUnix) ? .sent : .lost
+        }
+    }
+
     private func alreadyInsertedDoubleTap(strapUnix: UInt32, token: String) async -> Bool {
         let uid = userId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? userId
         let path = "\(baseURL)/rest/v1/whoop_events?select=id&user_id=eq.\(uid)&event_type=eq.double_tap&event_data->>strap_unix=eq.\(strapUnix)&limit=1"

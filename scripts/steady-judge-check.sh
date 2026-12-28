@@ -555,15 +555,16 @@ check("wrist sleep: survives an app restart in the night and keeps 70 min at mos
 
 // The buzz after a double tap
 func tick(preset: UInt8? = 0, age: TimeInterval = 0.4, gate: PartnerTouchBlockReason = .allowed, sleep: WristSleepRead.State = .awake,
-          open: Bool = false, since: TimeInterval? = nil) -> String? {
-    TapTick.heldReason(preset: preset, tapAge: age, gate: gate, sleep: sleep, appActive: open, sinceLastTick: since)
+          since: TimeInterval? = nil) -> String? {
+    TapTick.heldReason(preset: preset, tapAge: age, gate: gate, sleep: sleep, sinceLastTick: since)
 }
 check("tick: a live tap while awake buzzes", tick() == nil && tick(since: 3.1) == nil)
-check("tick: never asleep, not even with the app open; not known is quiet unless he has the app open",
-      tick(sleep: .asleep) == "asleep" && tick(sleep: .asleep, open: true) == "asleep" && tick(sleep: .unknown) == "sleep_unknown" && tick(sleep: .unknown, open: true) == nil)
+check("tick: never asleep; not known buzzes, a double tap is his own hand", tick(sleep: .asleep) == "asleep" && tick(sleep: .unknown) == nil)
+check("tick: starts on preset 1, the way back from one that runs too long is the short one",
+      TapTick.firstPreset == 1 && TapTick.safePreset == 0 && TapTick.presets.contains(TapTick.firstPreset) && tick(preset: TapTick.firstPreset) == nil)
 check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link all hold it, with their name",
-      [PartnerTouchBlockReason.alarmRinging, .napActive, .workoutActive, .historySyncing, .strapOffWrist, .missingOrStalePulse, .notStreaming].allSatisfy { tick(gate: $0, open: true) == $0.rawValue })
-check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200, open: true) == "late_tap" && tick(age: -60) == "late_tap")
+      [PartnerTouchBlockReason.alarmRinging, .napActive, .workoutActive, .historySyncing, .strapOffWrist, .missingOrStalePulse, .notStreaming].allSatisfy { tick(gate: $0) == $0.rawValue })
+check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200) == "late_tap" && tick(age: -60) == "late_tap")
 check("tick: 11 s behind is old, a strap clock 3 s off either way still buzzes", tick(age: 11) == "late_tap" && tick(age: 3) == nil && tick(age: -3) == nil)
 check("tick: at most once in 3 s, off means off", tick(since: 0.5) == "too_soon" && tick(since: 2.9) == "too_soon" && tick(preset: nil) == "off" && tick(preset: 7) == "off")
 let tapDuringTick = hexData("001cbba06570100000")

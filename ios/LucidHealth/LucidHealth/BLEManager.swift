@@ -76,7 +76,6 @@ class BLEManager: NSObject, ObservableObject {
     private var lastTapTickAt: Date?                           // bleQueue
     private var lastTapUnix: UInt32?                           // bleQueue
     private var tickTapAt: Double?                             // bleQueue, strap time of the tap the last tick belongs to
-    private var appIsActive = false                            // bleQueue
     private lazy var wristSleep: WristSleepRead = {            // bleQueue
         guard let d = UserDefaults.standard.data(forKey: Self.wristSleepKey),
               let saved = try? JSONDecoder().decode(WristSleepRead.self, from: d) else { return WristSleepRead() }
@@ -728,12 +727,6 @@ class BLEManager: NSObject, ObservableObject {
         ) { [weak self] _ in
             self?.syncSharedHealthData()
             self?.log("Cold-start widget sync: shared health data written to App Group")
-        }
-
-        for (name, active) in [(UIApplication.didBecomeActiveNotification, true), (UIApplication.willResignActiveNotification, false)] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                self?.bleQueue.async { self?.appIsActive = active }
-            }
         }
 
         // High-frequency broadcast toggle observer — when Fabi flips the toggle
@@ -4448,7 +4441,6 @@ extension BLEManager: CBPeripheralDelegate {
             tapAge: age,
             gate: evaluateLocalPartnerTouchGate(now: now, downloading: isDownloadingHistory),
             sleep: sleep,
-            appActive: appIsActive,
             sinceLastTick: lastTapTickAt.map { now.timeIntervalSince($0) }
         ) {
             evt("tap_tick", "held=\(held) sleep=\(sleep.rawValue) age=\(Int(age)) saved=true")
@@ -4469,7 +4461,7 @@ extension BLEManager: CBPeripheralDelegate {
     private static var activeTapTickPreset: UInt8? {
         let d = UserDefaults.standard
         guard d.string(forKey: tapTickTooLongKey) != appBuild else { return nil }
-        return UInt8(exactly: d.object(forKey: tapTickPresetKey) as? Int ?? 0)
+        return UInt8(exactly: d.object(forKey: tapTickPresetKey) as? Int ?? Int(TapTick.firstPreset))
     }
 
     private func sendLoopBuzz(patternId: UInt8, loops: UInt8, reason: StrapHapticReason) -> Bool {
@@ -4525,7 +4517,7 @@ extension BLEManager: CBPeripheralDelegate {
         evt("loop_buzz_end", "reason=\(length.reason.rawValue) preset=\(length.patternId) loops=\(length.loops) seconds=\(sec) stopped=\(length.stopped)")
         if length.reason.isHeart { playNextBurst(stopped: length.stopped) }
         let tooLong = length.seconds > TapTick.tooLongSec
-        if length.reason == .tapConfirm && tooLong { switchTapTickOff(why: "the strap buzzed \(sec) s") }
+        if length.reason == .tapConfirm && tooLong { tapTickTooLong(preset: length.patternId, seconds: sec) }
         guard length.reason == .presetTest else { return }
         let id = Int(length.patternId)
         let label = tooLong && length.stopped ? "over 3 s" : String(format: "%.1f s", length.seconds)
@@ -4535,6 +4527,23 @@ extension BLEManager: CBPeripheralDelegate {
             self.saveTapPreset(self.presetBeforeTest == id ? 0 : self.presetBeforeTest)
             self.tapTickNote = "Preset \(id) is too long for a tap. Your buzz is \(self.tapTickPreset < 0 ? "off" : "preset \(self.tapTickPreset)") again."
         }
+    }
+
+    private func tapTickTooLong(preset: UInt8, seconds: String) {
+        guard preset != TapTick.safePreset else {
+            switchTapTickOff(why: "the strap buzzed \(seconds) s")
+            return
+        }
+        evt("tap_tick_shorter", "preset=\(preset) seconds=\(seconds) now=\(TapTick.safePreset)")
+        DispatchQueue.main.async {
+            self.saveTapPreset(Int(TapTick.safePreset))
+            self.tapTickNote = "Preset \(preset) buzzed \(seconds) s, too long for a tap. Your buzz is preset \(TapTick.safePreset) now."
+        }
+    }
+
+    /// What became of his last double tap, for the card.
+    func lastTapFate() -> SupabaseClient.DoubleTapFate? {
+        lastDoubleTap.map { supabase.doubleTapFate(strapUnix: UInt32($0.timeIntervalSince1970)) }
     }
 
     private func switchTapTickOff(why: String) {

@@ -476,9 +476,12 @@ struct WristSleepRead: Codable, Equatable {
 /// One short buzz right after a double tap: the tap was registered and saved. Nothing about who saw it.
 enum TapTick {
     static let presets: ClosedRange<UInt8> = 0...6
+    /// Until he picks one himself. When the strap plays it too long, preset 0 takes over: that one is known to be short.
+    static let firstPreset: UInt8 = 1
+    static let safePreset: UInt8 = 0
     static let loops: UInt8 = 1
     static let minGapSec: TimeInterval = 3
-    /// A buzz right after a tap can read as one more tap (41 of 1,024 buzzes, within 0.7 s). Her hearts wait this long too.
+    /// His own third tap lands here. Her hearts wait this long too.
     static let afterEndSec: TimeInterval = 1.5
     /// Counted from the send, in case the strap's end event never comes.
     static let quietSec: TimeInterval = 2.6
@@ -494,14 +497,12 @@ enum TapTick {
         tapAge: TimeInterval,
         gate: PartnerTouchBlockReason,
         sleep: WristSleepRead.State,
-        appActive: Bool,
         sinceLastTick: TimeInterval?
     ) -> String? {
         guard let preset, presets.contains(preset) else { return "off" }
         guard abs(tapAge) <= maxTapAgeSec else { return "late_tap" }
         guard gate == .allowed else { return gate.rawValue }
         if sleep == .asleep { return "asleep" }
-        if sleep == .unknown && !appActive { return "sleep_unknown" }
         if let since = sinceLastTick, since >= 0, since < minGapSec { return "too_soon" }
         return nil
     }

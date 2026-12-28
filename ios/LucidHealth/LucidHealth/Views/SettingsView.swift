@@ -414,8 +414,19 @@ private struct TapBuzzCard: View {
         return "Stays quiet while you sleep, nap or train, while an alarm rings, and when the phone is out of reach."
     }
 
+    private var lastTap: String? {
+        if isShot { return "Your double tap at 14:32 went out." }
+        guard let at = bleManager.lastDoubleTap, let fate = bleManager.lastTapFate() else { return nil }
+        let t = at.formatted(date: .omitted, time: .shortened)
+        switch fate {
+        case .sent:    return "Your double tap at \(t) went out."
+        case .waiting: return "Your double tap at \(t) is saved. It goes out as soon as the phone is online."
+        case .lost:    return "Your double tap at \(t) did not go out."
+        }
+    }
+
     private func length(_ id: Int) -> String {
-        if isShot { return [0: "0.8 s", 1: "over 3 s", 2: "1.0 s"][id] ?? "not felt yet" }
+        if isShot { return [0: "0.8 s", 1: "0.6 s", 4: "over 3 s"][id] ?? "not felt yet" }
         return bleManager.tapPresetLengths[id] ?? "not felt yet"
     }
 
@@ -433,6 +444,14 @@ private struct TapBuzzCard: View {
                     tile(id, "\(id)", length(id))
                         .disabled(blocked != nil)
                         .opacity(blocked == nil ? 1 : 0.45)
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                if let line = lastTap {
+                    Text(line)
+                        .font(V3Font.text(13, .semibold)).foregroundStyle(V3.t1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 14)
                 }
             }
             Text("Her heart: a hold buzzes about as long as she holds, every tap is its own buzz. Try it, nothing is sent.")
