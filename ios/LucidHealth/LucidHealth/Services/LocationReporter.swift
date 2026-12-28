@@ -11,7 +11,8 @@ import UIKit
 final class LocationReporter: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let shared = LocationReporter()
     static let radius: CLLocationDistance = 150
-    private static let monitorName = "keled-home"
+    /// Letters and digits only. iOS ends the app at launch over any other name, and strap and alarm go with it.
+    private static let monitorName = "keledHome"
     private static let conditionId = "home"
     private static let mostPending = 500
 

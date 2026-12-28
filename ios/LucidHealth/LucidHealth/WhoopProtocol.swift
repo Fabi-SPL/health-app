@@ -476,7 +476,7 @@ struct WristSleepRead: Codable, Equatable {
 /// One short buzz right after a double tap: the tap was registered and saved. Nothing about who saw it.
 enum TapTick {
     static let presets: ClosedRange<UInt8> = 0...6
-    /// Until he picks one himself. One loop of preset 0 is 0.76 s, one of preset 1 is 8.4 s, the others nobody has felt.
+    /// Until he picks one himself. One loop of preset 0 is 0.76 s, one of preset 1 is 8.4 s, one of preset 2 is 1.03 s, 3 to 6 never ran.
     /// When the strap plays his pick too long, preset 0 takes over.
     static let firstPreset: UInt8 = 0
     static let safePreset: UInt8 = 0

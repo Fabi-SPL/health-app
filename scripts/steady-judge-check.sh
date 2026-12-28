@@ -108,6 +108,7 @@ code "$LOC" | has 'func saveLocations' || fail "LocationReporter moved, its guar
 START=$(code "$LOC" | awk '/^    func start\(\)/{p=1} /^    func turn\(on/{p=0} p')
 echo "$START" | has 'guard isOn, authStatus == .authorizedAlways else { return }' || fail "location starts without his switch or without Always"
 [ "$(echo "$START" | grep -c 'requestLocation\|startUpdatingLocation\|allowsBackgroundLocationUpdates')" = "0" ] || fail "location runs all the time, that eats the battery"
+[ "$(code "$LOC" | grep -cE 'monitorName = "[A-Za-z0-9]+"' || true)" = "1" ] || fail "iOS ends the app over a monitor name with anything but letters and digits"
 code "$LOC" | has 'guard Keychain.set(' || fail "home counts as set although the phone did not keep it"
 echo "ok   static guard: a location wake-up only writes a place"
 

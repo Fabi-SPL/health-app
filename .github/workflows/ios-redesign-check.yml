@@ -345,7 +345,11 @@ jobs:
             fi
           fi
           grep -h "location" "$WALK" | tail -20 || true
-          [ "$WALKED" = "yes" ] || echo "::warning::the simulated walk gave no left and back"
+          if [ "$WALKED" != "yes" ]; then
+            echo "::warning::the simulated walk gave no left and back"
+            tail -30 "$WALK" || true
+            ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i lucid | head || true
+          fi
 
           if [ -n "$FAIL" ]; then
             echo "::error::blank, crashed or unrendered screens:$FAIL"
@@ -532,7 +536,7 @@ jobs:
           xcrun simctl privacy "$UDID" grant location-always "$BUNDLE"
           xcrun simctl location "$UDID" set 52.51630,13.37770
           SIMCTL_CHILD_LOCATION_DEMO=live SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl launch --stdout="$WALK" --stderr="$WALK" "$UDID" "$BUNDLE" -LucidScreen location >/dev/null
-          seen "location home set" 90 || { grep -h "location" "$WALK" | tail -20 || true; echo "::error::no home could be set, the launches below would test nothing"; exit 1; }
+          seen "location home set" 90 || { tail -40 "$WALK" || true; python3 $RUNNER_TEMP/crash.py || true; echo "::error::no home could be set, the launches below would test nothing"; exit 1; }
           grep -h "location home" "$WALK"
           sleep 10
           xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
