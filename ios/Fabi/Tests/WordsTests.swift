@@ -63,6 +63,27 @@ final class WordsTests: XCTestCase {
         XCTAssertNil(t(h("missed"), .awake, 50000))
     }
 
+    // What goes to the server is what she did, inside its limits: starts at 0, no overlap, 40 ms at least, 5 s for one, 6 s for all, 6 presses
+    func testPresses() {
+        XCTAssertEqual(Press.list([[0, 3.012]]), [[0, 3012]])
+        XCTAssertEqual(Press.list([[0.3, 0.1], [0.6, 0.001], [1.1, 0.9]]), [[0, 100], [600, 40], [1100, 900]])
+        XCTAssertEqual(Press.list([[0, 9]]), [[0, 5000]])
+        XCTAssertEqual(Press.list([[0, 4], [4.5, 4]]), [[0, 4000], [4500, 1500]])
+        XCTAssertEqual(Press.list([[0, 1], [0.5, 1]]), [[0, 1000], [1000, 1000]], "never one on top of the other")
+        XCTAssertEqual(Press.list((0..<9).map { [Double($0) * 0.3, 0.1] }).count, 6)
+        XCTAssertEqual(Press.list([[0, 5], [6.2, 1]]), [[0, 5000]], "nothing after the end")
+        for _ in 0..<500 {
+            var t = 0.0; let p = (0..<Int.random(in: 1...8)).map { _ -> [Double] in let l = Double.random(in: 0.001...6); defer { t += l + Double.random(in: 0...0.9) }; return [t, l] }
+            let o = Press.list(p); var free = 0
+            XCTAssertEqual(o.first?.first, 0); XCTAssertLessThanOrEqual(o.count, 6)
+            for x in o { XCTAssertGreaterThanOrEqual(x[0], free); XCTAssertGreaterThan(x[1], 0); XCTAssertLessThanOrEqual(x[1], 5000); free = x[0] + x[1] }
+            XCTAssertLessThanOrEqual(free, 6000)
+        }
+        XCTAssertEqual([1, 2, 3, 6].map(Press.kind), ["long", "double", "beat", "beat"])
+        XCTAssertEqual(Press.words([[0, 0.1]]), "1 tap"); XCTAssertEqual(Press.words([[0, 0.1], [0.5, 0.1], [1, 0.2]]), "3 taps")
+        XCTAssertEqual(Press.words([[0, 3.04]]), "3.0 s"); XCTAssertEqual(Press.words([[0, 0.1], [0.5, 2]]), "1 hold and 1 tap"); XCTAssertEqual(Press.words([[0, 1], [2, 1]]), "2 holds")
+    }
+
     func testSamples() throws {
         let s = try XCTUnwrap(Samples.all)
         XCTAssertEqual(s.days.map(\.id), ["good", "short", "night", "off", "evening"])

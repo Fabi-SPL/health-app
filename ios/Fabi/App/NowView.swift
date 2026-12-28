@@ -17,7 +17,7 @@ struct NowView: View {
                 TimelineView(.periodic(from: .now, by: 1)) { tl in head(tl.date) }
                 Orb(size: room.orb).padding(.top, t ? 11 : 8 + g).padding(.bottom, t ? 9 : g)
                 TimelineView(.periodic(from: .now, by: 0.5)) { tl in felt(m.felt(at: tl.date)) }.padding(.top, t ? 3 : g)
-                HStack(spacing: 9) { ForEach(Buzz.allCases) { pick($0) } }.padding(.horizontal, 20).padding(.top, t ? 7 : g + 2)
+                strip.padding(.horizontal, 20).padding(.top, t ? 7 : g + 2)
                 Text(m.state == .gone && m.now != nil ? Words.one(gone, m.day) : Words.one(m.now, m.day)).type(t ? 20 : 22, .bold).tracking(-0.3).row(t ? 25 : 28).padding(.top, t ? 9 : 4 + g).padding(.horizontal, 20)
                 rings.padding(.top, t ? 9 : 14).padding(.horizontal, 20)
             }
@@ -82,13 +82,24 @@ struct NowView: View {
         .accessibilityElement(children: .combine).accessibilityIdentifier("felt").accessibilityAddTraits(.updatesFrequently)
     }
 
-    private func pick(_ k: Buzz) -> some View {
-        let on = m.kind == k
-        return Button { m.kind = k } label: {
-            VStack(spacing: 7) { BuzzMark(kind: k, color: on ? .white : Look.pink); Text(k.name).type(15, .medium, on ? .white : Look.soft).row(18) }
-                .frame(maxWidth: .infinity).frame(height: room.tight ? 50 : 60).background(on ? Color(0x4A2029) : Look.card, in: .rect(cornerRadius: 18))
-        }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : []).accessibilityIdentifier("buzz-\(k.rawValue)")
+    // Shows what her finger does while it does it, and what went out for a minute after
+    private var strip: some View {
+        TimelineView(.animation(minimumInterval: m.making == nil ? 0.5 : 1 / 30)) { tl in
+            let list = m.strip(at: tl.date), words = list.map(Press.words) ?? "Hold it longer or tap it a few times"
+            VStack(spacing: 7) {
+                Group {
+                    if let list { PressBars(list: list) } else {
+                        HStack(spacing: 20) { mark(48); HStack(spacing: 6) { mark(10); mark(10); mark(10) } }
+                    }
+                }.frame(height: 12)
+                Text(words).type(15, .medium, list == nil ? Look.soft : .white).row(18)
+            }
+            .padding(.horizontal, 18).frame(maxWidth: .infinity).frame(height: room.tight ? 50 : 60)
+            .background(list == nil ? Look.card : Color(0x4A2029), in: .rect(cornerRadius: 18))
+            .accessibilityElement(children: .ignore).accessibilityLabel(words).accessibilityIdentifier("strip")
+        }
     }
+    private func mark(_ w: Double) -> some View { Capsule().fill(Look.pink).frame(width: w, height: 10) }
 
     // ---------- three rings
     private var rings: some View {

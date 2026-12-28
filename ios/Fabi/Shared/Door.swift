@@ -211,15 +211,40 @@ struct Door {
     static func now(_ key: String) async throws -> Now { try await call("GET", "now", key: key) }
     static func day(_ key: String) async throws -> Day { try await call("GET", "day", key: key) }
     static func pings(_ key: String, change: [String: Any]? = nil) async throws -> Pings { try await call(change == nil ? "GET" : "POST", "settings", key: key, body: change) }
-    static func touch(_ key: String, _ kind: Buzz) async throws -> Now { try await call("POST", "touch", key: key, body: ["kind": kind.rawValue]) }
+    static func touch(_ key: String, _ presses: [[Double]]) async throws -> Now { try await call("POST", "touch", key: key, body: ["kind": Press.kind(presses.count), "presses": Press.list(presses)]) }
     static func device(_ key: String, token: String, env: String) async throws { let _: Fine = try await call("POST", "device", key: key, body: ["token": token, "env": env, "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""]) }
     static func signOut(_ key: String) async throws { let _: Fine = try await call("POST", "sign-out", key: key) }
 }
 
-enum Buzz: String, CaseIterable, Identifiable {
-    case long, double, beat
-    var id: String { rawValue }
-    var name: String { self == .long ? "Long" : self == .double ? "Double" : "Heartbeat" }
+// How she pressed the heart: [start, length] of every press, in seconds from the first touch.
+enum Press {
+    static let most = 6, longest = 5.0, whole = 6.0
+    static let quiet = 0.9            // this long without a finger and it goes out
+    static let short = 0.4            // up to here it counts as a tap
+
+    // For the server, in milliseconds. It refuses a list that overlaps, starts late or runs over 6 seconds.
+    static func list(_ presses: [[Double]]) -> [[Int]] {
+        let end = Int(whole * 1000)
+        var free = 0, out: [[Int]] = []
+        for (i, x) in presses.prefix(most).enumerated() {
+            let a = i == 0 ? 0 : max(free, Int((x[0] * 1000).rounded()))
+            guard a < end else { break }
+            let l = min(max(40, Int((x[1] * 1000).rounded())), Int(longest * 1000), end - a)
+            out.append([a, l]); free = a + l
+        }
+        return out
+    }
+    // An older version of his app knows only these three
+    static func kind(_ n: Int) -> String { n <= 1 ? "long" : n == 2 ? "double" : "beat" }
+
+    static func words(_ presses: [[Double]]) -> String {
+        let holds = presses.filter { $0[1] > short }, taps = presses.count - holds.count
+        let t = taps == 1 ? "1 tap" : "\(taps) taps"
+        if holds.isEmpty { return t }
+        if presses.count == 1 { return String(format: "%.1f s", holds[0][1]) }
+        let h = holds.count == 1 ? "1 hold" : "\(holds.count) holds"
+        return taps == 0 ? h : h + " and " + t
+    }
 }
 
 // The key of this phone. App, widget and ping extension share it through the first keychain group all three carry.

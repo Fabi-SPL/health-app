@@ -40,11 +40,18 @@ final class AppModel {
     var codeNote: String?
     var busy = false
 
-    // the tap
-    var kind: Buzz = Buzz(rawValue: UserDefaults.standard.string(forKey: "kind") ?? "") ?? .long { didSet { UserDefaults.standard.set(kind.rawValue, forKey: "kind") } }
+    // the press. Times in seconds from her first touch
+    struct Making {
+        var from: Date, done: [[Double]] = [], down: Double? = nil
+        var still: Double? = nil          // pictures only: time stands here
+        func time(_ d: Date) -> Double { still ?? d.timeIntervalSince(from) }
+    }
+    var making: Making?
+    var sent: (presses: [[Double]], until: Date)?
     var sending = false
+    @ObservationIgnored private var staying = UIBackgroundTaskIdentifier.invalid
     var note: (text: String, until: Date)?
-    var out: (at: Date, kind: Buzz)?      // rings leaving the heart
+    var waves: [(at: Date, len: Double)] = []   // rings leaving the heart, one for every press
     var back: Date?                       // rings coming home
     var allowed: Bool?                    // notifications on this phone
     var sampleID = "good"
@@ -59,6 +66,8 @@ final class AppModel {
     @ObservationIgnored private var token: String?
     @ObservationIgnored private var sampleStart = Date()
     @ObservationIgnored private var sampleTaps: [Date] = []
+    @ObservationIgnored private var pressTask: Task<Void, Never>?
+    @ObservationIgnored private var queue: [[Double]]?
 
     private init() {
         if key != nil { stage = .live }
@@ -68,6 +77,11 @@ final class AppModel {
         if let s = d.string(forKey: "sample") { startSample(s) }
         if let t = d.string(forKey: "tab") { tab = t == "sleep" ? .sleep : t == "day" ? .day : .now }
         if d.bool(forKey: "settings") { settingsOpen = true }
+        // pictures only: a finger that has been down for this long, after this many taps
+        if let h = d.string(forKey: "held").flatMap(Double.init) {
+            let taps = (0..<d.integer(forKey: "taps")).map { [Double($0) * 0.4, 0.1] }, a = Double(taps.count) * 0.4
+            making = Making(from: Date(), done: taps, down: a, still: a + h)
+        }
         if let l = d.string(forKey: "link"), let u = URL(string: l) { Task { open(u) } }   // launch argument, tests only: his link was tapped
         #endif
     }
@@ -103,8 +117,8 @@ final class AppModel {
         guard isSample else { return now?.heart }
         guard let t = sampleTaps.last, let s = now?.state else { return nil }
         let e = d.timeIntervalSince(t), sent = moment(t), answer = sampleTaps.count % 2 == 1 ? 2.9 : 7.6
-        guard s == .awake, e >= 1.2 else { return Heart(kind: kind.rawValue, state: "waiting", sentAt: sent) }
-        return Heart(kind: kind.rawValue, state: e >= answer ? "tapped_back" : "delivered", sentAt: sent, deliveredAt: sent + 1.2, tappedBackAt: e >= answer ? sent + answer : nil)
+        guard s == .awake, e >= 1.2 else { return Heart(kind: "long", state: "waiting", sentAt: sent) }
+        return Heart(kind: "long", state: e >= answer ? "tapped_back" : "delivered", sentAt: sent, deliveredAt: sent + 1.2, tappedBackAt: e >= answer ? sent + answer : nil)
     }
 
     func felt(at d: Date) -> (text: String, back: Bool, idle: Bool) {
@@ -126,36 +140,104 @@ final class AppModel {
         return Words.line(now, day, at: moment(d), live: pulse(at: d) != nil)
     }
 
-    // ---------- the tap
-    func tap() {
-        guard !sending, now != nil else { return }
-        note = nil
-        Feel.play(kind)
-        if state == .awake { out = (Date(), kind) }
+    // ---------- the press
+    // The finger is down. The first touch starts the clock, everything until a short rest is one heart.
+    func down() {
+        guard now != nil else { return }
+        var x = making ?? Making(from: Date())
+        let a = x.done.isEmpty && x.down == nil ? 0 : x.time(Date())
+        guard x.down == nil, x.done.count < Press.most, a < Press.whole - 0.05 else { return }
+        x.down = a; making = x; note = nil
+        Feel.begin()
+        after(min(Press.longest, Press.whole - a)) { $0.lift(full: true); $0.finish(in: Press.quiet) }
+    }
+    func up() { lift(); finish(in: Press.quiet) }
+    // The page scrolled, that was no press
+    func drop() {
+        guard var x = making, x.down != nil else { return }
+        x.down = nil; making = x.done.isEmpty ? nil : x
+        pressTask?.cancel(); Feel.end()
+        finish(in: Press.quiet)
+    }
+    func once() { down(); up() }
+
+    private func lift(full: Bool = false) {
+        guard var x = making, let a = x.down else { return }
+        let len = min(max(0.04, x.time(Date()) - a), Press.longest, Press.whole - a)
+        x.done.append([a, len]); x.down = nil; making = x
+        pressTask?.cancel(); Feel.end(full: full)
+        if state == .awake { waves = waves.filter { Date().timeIntervalSince($0.at) < 2.2 }; waves.append((at: Date(), len: len)) }
+    }
+    private func finish(in wait: Double = 0) {
+        guard let x = making, x.down == nil else { return }
+        let left = Press.whole - (x.done.last.map { $0[0] + $0[1] } ?? 0)
+        guard wait > 0, x.done.count < Press.most, left > 0.05 else { making = nil; if !x.done.isEmpty { send(x.done) }; return }
+        after(wait) { $0.finish() }
+    }
+    private func after(_ s: Double, _ go: @escaping @MainActor (AppModel) -> Void) {
+        pressTask?.cancel()
+        pressTask = Task { [weak self] in try? await Task.sleep(for: .seconds(s)); if !Task.isCancelled, let self { go(self) } }
+    }
+
+    // seconds this finger has been down, and how much of what it may have
+    func held(at d: Date) -> (sec: Double, share: Double)? {
+        guard let x = making, let a = x.down else { return nil }
+        let s = max(0, x.time(d) - a)
+        return (s, min(1, s / min(Press.longest, Press.whole - a)))
+    }
+    // what the strip draws: the presses so far, then for a minute the ones that went out
+    func strip(at d: Date) -> [[Double]]? {
+        if let x = making { return x.done + (x.down.map { [[$0, max(0.04, min(x.time(d) - $0, Press.longest, Press.whole - $0))]] } ?? []) }
+        return sent.flatMap { d < $0.until ? $0.presses : nil }
+    }
+
+    private func send(_ p: [[Double]]) {
+        sent = (p, Date() + 60)
         if isSample {
             sampleTaps.append(Date())
             let n = sampleTaps.count, wait = n % 2 == 1 ? 2.9 : 7.6
             if now?.state == .awake { Task { try? await Task.sleep(for: .seconds(wait)); if self.sampleTaps.count == n, self.isSample { self.cameBack() } } }
             return
         }
-        guard let key else { return }
+        guard key != nil else { return }
+        queue = p
+        guard !sending else { return }
         sending = true
+        stay()
         Task {
-            defer { sending = false }
-            do {
-                let n = try await Door.touch(key, kind)
+            defer { sending = false; leave() }
+            while let next = queue { queue = nil; await carry(next) }
+        }
+    }
+    // She presses and puts the phone away: iOS would stop the app before the heart is out, so it asks for the time
+    private func stay() { staying = UIApplication.shared.beginBackgroundTask(withName: "heart") { [weak self] in self?.leave() } }
+    private func leave() {
+        guard staying != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(staying); staying = .invalid
+    }
+    // One heart in 10 seconds: a quick second one waits its turn here instead of getting lost
+    private func carry(_ p: [[Double]]) async {
+        guard let key else { return }
+        let pressed = Date()
+        do {
+            for again in [false, true] {
+                let n = try await Door.touch(key, p)
                 absorb(n)
-                if n.answer == "too_soon" { say("Give it a moment") }
                 fastUntil = Date() + 60
-                startNow()
-            } catch {
-                out = nil
-                if !failed(error, count: false) { say(error as? DoorError == .slowDown ? "Give it a moment" : "That did not go out. Try again.") }
+                guard n.answer == "too_soon" else { startNow(); return }
+                if queue != nil { return }
+                let left = 10.5 - (n.at - (n.heart?.sentAt.timeIntervalSince1970 ?? 0))
+                guard !again, left > 0 else { sent = nil; say("Give it a moment"); startNow(); return }
+                try await Task.sleep(for: .seconds(left))
+                guard Date().timeIntervalSince(pressed) < 60 else { sent = nil; return }   // the app slept: no heart hours later
             }
+        } catch {
+            sent = nil
+            if !failed(error, count: false) { say(error as? DoorError == .slowDown ? "Give it a moment" : "That did not go out. Try again.") }
         }
     }
     private func say(_ s: String) { note = (s, Date() + 4); Feel.no() }
-    private func cameBack() { back = Date(); Feel.play(.double) }
+    private func cameBack() { back = Date(); Feel.back() }
 
     // ---------- talking to the door
     func wake() {
@@ -166,6 +248,7 @@ final class AppModel {
     }
     func rest() {
         awake = false
+        if making != nil { lift(); finish() }
         nowLoop?.cancel(); dayLoop?.cancel()
         if stage == .live { WidgetCenter.shared.reloadAllTimelines() }
     }
@@ -288,6 +371,7 @@ final class AppModel {
         nowLoop?.cancel(); dayLoop?.cancel()
         KeyBox.write(nil); key = nil
         now = nil; day = nil; pings = nil; settingsOpen = false; codeNote = n; stage = .welcome; wire = .loading
+        pressTask?.cancel(); making = nil; sent = nil; queue = nil; waves = []
         UIApplication.shared.unregisterForRemoteNotifications()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         WidgetCenter.shared.reloadAllTimelines()
@@ -323,17 +407,27 @@ final class AppModel {
         guard let s = samples.first(where: { $0.id == id }) ?? samples.first else { return }
         nowLoop?.cancel(); dayLoop?.cancel()
         stage = .sample; sampleID = s.id; now = s.now; day = s.day; pings = pings ?? Samples.all?.pings; wire = .fine
-        sampleStart = Date(); sampleTaps = []; out = nil; back = nil; note = nil
+        sampleStart = Date(); sampleTaps = []; waves = []; sent = nil; back = nil; note = nil
     }
     func endSample() { stage = .welcome; now = nil; day = nil; pings = nil; settingsOpen = false; wire = .loading; tab = .now; codeNote = nil }
 }
 
-// Her phone plays the same pattern his wrist gets
-enum Feel {
-    @MainActor static func play(_ k: Buzz) {
-        let hit = UIImpactFeedbackGenerator(style: .heavy)
-        let at: [Double] = k == .long ? [0, 0.12, 0.24, 0.36] : k == .double ? [0, 0.34] : [0, 0.2, 0.95, 1.15]
-        for t in at { DispatchQueue.main.asyncAfter(deadline: .now() + t) { hit.impactOccurred() } }
+// Her phone hums for as long as her finger is down
+@MainActor enum Feel {
+    private static var hum: Timer?
+    static func begin() {
+        hum?.invalidate()
+        let first = UIImpactFeedbackGenerator(style: .heavy), more = UIImpactFeedbackGenerator(style: .soft)
+        first.impactOccurred(); more.prepare()
+        hum = Timer.scheduledTimer(withTimeInterval: 0.09, repeats: true) { _ in MainActor.assumeIsolated { more.impactOccurred(intensity: 0.8) } }
     }
-    @MainActor static func no() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+    static func end(full: Bool = false) {
+        hum?.invalidate(); hum = nil
+        if full { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+    }
+    static func back() {
+        let hit = UIImpactFeedbackGenerator(style: .heavy)
+        for t in [0, 0.34] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { hit.impactOccurred() } }
+    }
+    static func no() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
 }
