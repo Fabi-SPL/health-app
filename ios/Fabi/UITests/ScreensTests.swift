@@ -80,14 +80,40 @@ final class ScreensTests: XCTestCase {
     func testSampleTap() {
         launch(["sample": "good"])
         XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 45))
-        app.buttons["buzz-beat"].tap(); app.buttons["heart"].tap()
-        Thread.sleep(forTimeInterval: 0.45); shot("tap-1-out")
-        reads("felt", "He tapped back", 45); shot("tap-2-back")
+        reads("strip", "Hold it longer or tap it a few times"); shot("tap-0-idle")
+        app.buttons["heart"].tap(withNumberOfTaps: 3, numberOfTouches: 1); shot("tap-1-out")
+        reads("strip", "3 taps"); reads("felt", "He tapped back", 45); shot("tap-2-back")
         app.buttons["tab-Sleep"].tap(); Thread.sleep(forTimeInterval: 0.8); shot("tab-tapped")
         XCTAssertTrue(app.staticTexts["Sleep"].firstMatch.isHittable)
         app.swipeRight(); Thread.sleep(forTimeInterval: 0.8)
         XCTAssertTrue(app.buttons["heart"].isHittable, "swiping goes back to Now")
         launch(["sample": "night"]); XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 45)); app.buttons["heart"].tap(); reads("felt", "He gets it when he's up"); shot("tap-asleep")
+    }
+
+    // a finger that rests on the heart, frozen for the picture: alone, after two taps, while he sleeps, without his band
+    func testHeldPictures() {
+        for (n, a) in [("good", ["sample": "good", "held": "2.4"]), ("taps", ["sample": "good", "held": "1.3", "taps": "2"]), ("night", ["sample": "night", "held": "3.5"]), ("off", ["sample": "off", "held": "4.9"])] {
+            launch(a); XCTAssertTrue(app.buttons["heart"].waitForExistence(timeout: 45)); Thread.sleep(forTimeInterval: 0.8); shot("held-" + n)
+        }
+        reads("strip", "4.9 s")
+    }
+    private func strip(like p: String, file: StaticString = #filePath, line: UInt = #line) {
+        let e = app.descendants(matching: .any).matching(identifier: "strip").matching(NSPredicate(format: "label MATCHES %@", p)).firstMatch
+        XCTAssertTrue(e.waitForExistence(timeout: 20), "strip says '\(app.descendants(matching: .any)["strip"].label)', not \(p)", file: file, line: line)
+    }
+    // her heart is as long as she holds it. What the door got stands in stand.log
+    func testHoldAndTaps() {
+        signIn("GOODDAY001"); reads("line", "Up since")
+        let h = app.buttons["heart"]
+        // a swipe that starts on the heart scrolls the page and sends nothing
+        let y = h.frame.minY; h.swipeUp(); Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertLessThan(h.frame.minY, y - 40, "the page scrolls"); app.swipeDown(); Thread.sleep(forTimeInterval: 1.5)
+        strip(like: "Hold it longer.*")
+        h.press(forDuration: 3); strip(like: "[2-4]\\.\\d s"); shot("hold-sent")
+        // a quick second heart waits its turn by itself and goes out
+        h.tap(withNumberOfTaps: 3, numberOfTouches: 1); strip(like: "3 taps"); shot("hold-second")
+        reads("felt", "On its way", 15); buzzed(); shot("hold-second-buzzed")
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "felt").matching(NSPredicate(format: "label CONTAINS 'Give it a moment'")).firstMatch.exists)
     }
 
     // ---------- the door
