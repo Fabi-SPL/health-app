@@ -489,6 +489,8 @@ enum TapTick {
     /// The strap took more loops than asked for. The longest a tap is ever ignored.
     static let quietIfLongSec: TimeInterval = 5
     static let tooLongSec: Double = 2.5
+    /// One end event can be wrong. Two long ones in a row are the strap.
+    static let longInARow = 2
     /// The strap hands old taps over again after a dropout. Those never buzz.
     static let maxTapAgeSec: TimeInterval = 8
 
@@ -506,6 +508,27 @@ enum TapTick {
         if sleep == .asleep { return "asleep" }
         if let since = sinceLastTick, since >= 0, since < minGapSec { return "too_soon" }
         return nil
+    }
+}
+
+/// Counts long buzzes after a double tap. A normal one or another preset starts over.
+struct LongTickRun {
+    private var preset: UInt8?
+    private(set) var count = 0
+
+    /// true when the preset has to go.
+    mutating func ended(preset: UInt8, seconds: Double) -> Bool {
+        guard seconds > TapTick.tooLongSec else { reset(); return false }
+        count = self.preset == preset ? count + 1 : 1
+        self.preset = preset
+        guard count >= TapTick.longInARow else { return false }
+        reset()
+        return true
+    }
+
+    private mutating func reset() {
+        preset = nil
+        count = 0
     }
 }
 

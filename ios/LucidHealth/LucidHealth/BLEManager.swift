@@ -74,6 +74,7 @@ class BLEManager: NSObject, ObservableObject {
     private var heartPlayer: HeartPlayer?                      // under partnerTouchLock
     private var tickQuietUntil: Date = .distantPast            // bleQueue
     private var lastTapTickAt: Date?                           // bleQueue
+    private var longTickRun = LongTickRun()                    // bleQueue
     private var lastTapUnix: UInt32?                           // bleQueue
     private var tickTapAt: Double?                             // bleQueue, strap time of the tap the last tick belongs to
     private lazy var wristSleep: WristSleepRead = {            // bleQueue
@@ -4517,7 +4518,13 @@ extension BLEManager: CBPeripheralDelegate {
         evt("loop_buzz_end", "reason=\(length.reason.rawValue) preset=\(length.patternId) loops=\(length.loops) seconds=\(sec) stopped=\(length.stopped)")
         if length.reason.isHeart { playNextBurst(stopped: length.stopped) }
         let tooLong = length.seconds > TapTick.tooLongSec
-        if length.reason == .tapConfirm && tooLong { tapTickTooLong(preset: length.patternId, seconds: sec) }
+        if length.reason == .tapConfirm {
+            if longTickRun.ended(preset: length.patternId, seconds: length.seconds) {
+                tapTickTooLong(preset: length.patternId, seconds: sec)
+            } else if tooLong {
+                evt("tap_tick_long", "preset=\(length.patternId) seconds=\(sec) in_a_row=\(longTickRun.count)")
+            }
+        }
         guard length.reason == .presetTest else { return }
         let id = Int(length.patternId)
         let label = tooLong && length.stopped ? "over 3 s" : String(format: "%.1f s", length.seconds)

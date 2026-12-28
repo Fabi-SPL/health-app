@@ -90,6 +90,7 @@ echo "$HEART" | has 'asyncAfter(wallDeadline:' || fail "the pause inside a heart
 [ "$(code "$BLE" | grep -c 'wallDeadline: .now() + HeartRhythm.netSec(loops: loops)')" = "1" ] || fail "the emergency stop would cut a long hold"
 [ "$(code "$BLE" | grep -c 'playNextBurst(stopped:')" = "2" ] && code "$BLE" | awk '/private func noteBuzzEnded\(/{p=1} /private func switchTapTickOff\(/{p=0} p' | has 'playNextBurst(stopped: length.stopped)' || fail "a buzz of her heart no longer waits for the end of the one before"
 [ "$(code "$BLE" | grep -c 'rhythm.bursts.dropFirst()')" = "0" ] || fail "the buzzes of a heart are planned ahead again"
+[ "$(code "$BLE" | grep -c 'tapTickTooLong(preset:')" = "2" ] && code "$BLE" | has 'if longTickRun.ended(preset: length.patternId, seconds: length.seconds) {' || fail "one stray reading switches the tap buzz over"
 code "$BLE" | awk '/private func cancelPartnerTouchSequence\(/{p=1} /private func deliveredPartnerTouchSnapshot\(/{p=0} p' | has 'heartPlayer = nil' || fail "an alarm or his tap leaves the rest of a heart waiting"
 [ "$(echo "$RAMP" | grep -n 'dropWaitingStops()' | head -1 | cut -d: -f1)" -lt "$(echo "$RAMP" | grep -n 'sendHapticRaw(0' | head -1 | cut -d: -f1)" ] || fail "a waiting stop can cut the first buzz of an alarm"
 [ "$(code "$BLE" | grep -c 'stopHapticWorkItems')" = "4" ] || fail "waiting stops are touched outside their lock"
@@ -582,6 +583,15 @@ check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link 
 check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200) == "late_tap" && tick(age: -60) == "late_tap")
 check("tick: 11 s behind is old, a strap clock 3 s off either way still buzzes", tick(age: 11) == "late_tap" && tick(age: 3) == nil && tick(age: -3) == nil)
 check("tick: at most once in 3 s, off means off", tick(since: 0.5) == "too_soon" && tick(since: 2.9) == "too_soon" && tick(preset: nil) == "off" && tick(preset: 7) == "off")
+func longRun(_ buzzes: [(UInt8, Double)]) -> [Bool] {
+    var run = LongTickRun()
+    return buzzes.map { run.ended(preset: $0.0, seconds: $0.1) }
+}
+check("tick: one long buzz changes nothing, the second in a row does, and then it counts from the start",
+      longRun([(2, 8.4)]) == [false] && longRun([(2, 8.4), (2, 3.0), (2, 8.4)]) == [false, true, false])
+check("tick: a normal buzz or another preset between two long ones starts the count over",
+      longRun([(2, 8.4), (2, 0.76), (2, 8.4)]) == [false, false, false] && longRun([(2, 8.4), (3, 8.4)]) == [false, false] &&
+      longRun([(0, 0.76), (0, 2.5), (0, 0.76)]) == [false, false, false])
 let tapDuringTick = hexData("001cbba06570100000")
 check("a shake from the tick itself is no second tap, and an alarm tap goes through even then",
       DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, tickQuietUntil: t0.addingTimeInterval(1), rawData: tapDuringTick, now: t0) == .dropIgnoredTap(reason: "tick_motor_active") &&

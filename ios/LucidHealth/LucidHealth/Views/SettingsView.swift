@@ -426,7 +426,7 @@ private struct TapBuzzCard: View {
             case "answer": return "Your double tap at \(t) reached her: you tapped back."
             case "hello":  return "Your double tap at \(t) reached her: Fabi thought of you."
             case "near":   return "Your double tap at \(t) came within a minute of the one before. She got one."
-            case "kept":   return "Your double tap at \(t) stayed here. Asleep, in sport or right after an alarm none goes to her."
+            case "kept":   return "Your double tap at \(t) stayed here. Asleep, in sport, right after an alarm or right after a buzz none goes to her."
             default:       return "Your double tap at \(t) went out."
             }
         case .waiting: return "Your double tap at \(t) is saved. It goes out as soon as the phone is online."
