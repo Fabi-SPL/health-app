@@ -1206,5 +1206,113 @@ end $$;
 
 revoke execute on all functions in schema partner_app from public, anon, authenticated, service_role;
 
+-- Part thirteen: a heart carries how she pressed it. Up to 6 presses as [start, length] in milliseconds from the first touch, 6 seconds in all, one press 5 seconds at most.
+-- `kind` stays filled, so an older version of his app still buzzes. An app that sends no list works as before.
+alter table partner_app.touches add column presses jsonb;
+
+create function partner_app.presses(p jsonb) returns jsonb language plpgsql immutable set search_path = '' as $$
+declare x jsonb; res jsonb := '[]'; a numeric; b numeric; free numeric := 0;
+begin
+  if p is null or jsonb_typeof(p) <> 'array' or jsonb_array_length(p) not between 1 and 6 then return null; end if;
+  for x in select e from jsonb_array_elements(p) with ordinality y(e, i) order by i loop
+    if jsonb_typeof(x) <> 'array' or jsonb_array_length(x) <> 2 or jsonb_typeof(x->0) <> 'number' or jsonb_typeof(x->1) <> 'number' then return null; end if;
+    a := round((x->>0)::numeric); b := round((x->>1)::numeric);
+    if a < free or a >= 6000 or b < 1 or b > 60000 or (free = 0 and a <> 0) then return null; end if;
+    b := least(greatest(b, 40), 5000, 6000 - a); free := a + b;
+    res := res || jsonb_build_array(jsonb_build_array(a, b));
+  end loop;
+  return res;
+exception when others then return null;
+end $$;
+
+create or replace function public.partner_touch(p_kind text) returns text language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; last partner_app.touches;
+begin
+  select * into l from partner_app.link where partner = auth.uid() for update;
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  select * into last from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  if last.sent_at > now() - interval '10 seconds'
+     or (select count(*) from partner_app.touches where partner = l.partner and sent_at > now() - interval '1 hour') >= 30 then return 'too_soon'; end if;
+  if last.id is not null and last.delivered_at is null and last.sent_at > now() - interval '12 hours' then
+    update partner_app.touches set kind = p_kind, sent_at = now() where id = last.id;
+  else
+    insert into partner_app.touches (partner, kind) values (l.partner, p_kind);
+  end if;
+  return 'waiting';
+end $$;
+
+create or replace function public.partner_next_touch() returns jsonb language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object('id', t.id, 'kind', t.kind) || case when t.presses is null then '{}' else jsonb_build_object('presses', t.presses) end
+  from partner_app.link l
+  cross join lateral (select * from partner_app.touches x where x.partner = l.partner order by x.sent_at desc limit 1) t
+  cross join lateral (select r.recorded_at, r.heart_rate from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1) h
+  where l.owner = auth.uid() and t.delivered_at is null and t.sent_at > now() - interval '12 hours'
+    and h.recorded_at > now() - interval '1 minute' and h.heart_rate > 0 and (partner_app.sleep_now(l.owner)).surely_awake
+$$;
+
+create or replace function public.partner_now() returns jsonb language plpgsql security definer set search_path = '' as $$
+declare l partner_app.link; h record; t partner_app.touches; bpm int; was int; state text; seen timestamptz; beats jsonb;
+begin
+  select * into l from partner_app.link where partner = auth.uid();
+  if not found then raise exception 'no access' using errcode = '42501'; end if;
+  select * into t from partner_app.touches where partner = l.partner order by sent_at desc limit 1;
+  select r.recorded_at, r.heart_rate into h from public.realtime_health r where r.user_id = l.owner order by r.recorded_at desc limit 1;
+  state := case when h.recorded_at is null or h.recorded_at < now() - interval '30 minutes' or coalesce(h.heart_rate, 0) = 0 then 'no_signal'
+                when (partner_app.sleep_now(l.owner, case when h.recorded_at < now() - interval '1 minute' then h.recorded_at else now() end)).asleep then 'asleep' else 'awake' end;
+  if state <> 'no_signal' and h.recorded_at > now() - interval '10 seconds' and h.heart_rate between 30 and 220
+     and exists (select 1 from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '30 seconds' and r.heart_rate <> h.heart_rate)
+  then bpm := h.heart_rate;
+    select jsonb_agg(jsonb_build_array(round(extract(epoch from r.recorded_at)::numeric, 1), r.heart_rate) order by r.recorded_at) into beats
+      from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '9 seconds' and r.heart_rate between 30 and 220 and r.source is distinct from 'whoop_ble_backfill';
+  else
+    select r.recorded_at, r.heart_rate into seen, was from public.realtime_health r where r.user_id = l.owner and r.recorded_at > now() - interval '3 days' and r.heart_rate between 30 and 220
+       and (h.recorded_at < now() - interval '10 seconds' or r.heart_rate <> h.heart_rate) order by r.recorded_at desc limit 1;
+  end if;
+  return jsonb_build_object('at', round(extract(epoch from now())::numeric, 1), 'state', state, 'pulse', bpm, 'beats', beats, 'last', was, 'seen_at', seen, 'heart', case when t.id is null then null else jsonb_build_object('kind', t.kind, 'sent_at', t.sent_at,
+    'state', case when t.answered_at is not null then 'tapped_back' when t.delivered_at is not null then 'delivered' when t.sent_at < now() - interval '12 hours' then 'missed' else 'waiting' end, 'delivered_at', t.delivered_at, 'tapped_back_at', t.answered_at) || case when t.presses is null then '{}' else jsonb_build_object('presses', t.presses) end end)
+    || coalesce((select jsonb_build_object('hello', e.at) from partner_app.hellos e where e.partner = l.partner and e.at > now() - interval '12 hours' order by e.at desc limit 1), '{}');
+end $$;
+
+create or replace function public.partner_call(p_key text, p_what text, p_args jsonb default '{}') returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v partner_app.devices; who uuid; k text; r text; list jsonb; b text := p_args->>'bind';
+begin
+  if p_what = 'sign_in' then
+    if b is null or b !~ '^[0-9a-f]{64}$' then return '{"error": "bad"}'; end if;
+    update partner_app.codes c set used_at = coalesce(c.used_at, now()) from partner_app.link l
+     where c.hash = partner_app.hash(upper(regexp_replace(left(coalesce(p_args->>'code', ''), 40), '[^A-Za-z0-9]', '', 'g'))) and ((c.used_at is null and c.expires_at > now())
+       -- the answer got lost on the way: the same phone may ask again for ten minutes, nobody else
+       or (c.used_at > now() - interval '10 minutes' and exists (select 1 from partner_app.devices d where d.partner = c.partner and d.bind = b and d.made_at >= c.used_at)))
+       and l.partner = c.partner returning c.partner into who;
+    if who is null then return '{"error": "code"}'; end if;
+    k := encode(extensions.gen_random_bytes(32), 'hex');
+    delete from partner_app.devices where partner = who;
+    insert into partner_app.devices (partner, key_hash, bind) values (who, partner_app.hash(k || ':' || b), b);
+    return jsonb_build_object('key', k);
+  end if;
+  select * into v from partner_app.devices where key_hash = partner_app.hash(p_key);
+  if not found then return '{"error": "signed_out"}'; end if;
+  if v.seen_at < now() - interval '5 minutes' then update partner_app.devices set seen_at = now() where id = v.id; end if;
+  perform set_config('request.jwt.claim.sub', '', true), set_config('request.jwt.claims', json_build_object('sub', v.partner, 'role', 'partner')::text, true);
+  case p_what
+    when 'now' then return public.partner_now();
+    when 'day' then return public.partner_day();
+    when 'settings' then return public.partner_settings(coalesce(p_args, '{}'));
+    when 'touch' then
+      if coalesce(p_args->>'kind', '') not in ('long', 'double', 'beat') then return '{"error": "bad"}'; end if;
+      list := partner_app.presses(p_args->'presses');
+      if p_args ? 'presses' and list is null then return '{"error": "bad"}'; end if;
+      r := public.partner_touch(p_args->>'kind');
+      if r = 'waiting' then update partner_app.touches set presses = list where id = (select id from partner_app.touches where partner = v.partner order by sent_at desc limit 1); end if;
+      return public.partner_now() || jsonb_build_object('answer', r);
+    when 'device' then
+      if coalesce(p_args->>'token', '') !~ '^[0-9a-f]{32,200}$' or coalesce(p_args->>'env', '') not in ('sandbox', 'production') then return '{"error": "bad"}'; end if;
+      update partner_app.devices set push_token = p_args->>'token', push_env = p_args->>'env', build = case when p_args->>'build' ~ '^[0-9]{1,6}$' then (p_args->>'build')::int end where id = v.id; return '{"ok": true}';
+    when 'sign_out' then delete from partner_app.devices where id = v.id; return '{"ok": true}';
+    else return '{"error": "bad"}';
+  end case;
+end $$;
+
+revoke execute on all functions in schema partner_app from public, anon, authenticated, service_role;
+
 notify pgrst, 'reload schema';
 commit;

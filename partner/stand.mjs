@@ -31,7 +31,7 @@ const answer = ({ p_key, p_what, p_args = {} }) => {
   if (p.kind === 'down' && e > 25) return null
   if (p_what === 'now') return now(p)
   if (p_what === 'day') return dayOf(p)
-  if (p_what === 'touch') { const n = now(p); if (p.tap && n.at - p.tap.at < 180) return { ...n, answer: 'too_soon' }; p.tap = { kind: p_args.kind, at: n.at }; return { ...now(p), answer: 'waiting' } }
+  if (p_what === 'touch') { const n = now(p); const e = p.tap && n.at - p.tap.at; console.log('touch', p.kind, p_args.kind, JSON.stringify(p_args.presses), p.tap ? e.toFixed(1) : ''); if (!Array.isArray(p_args.presses)) return { error: 'bad' }; if (p.tap && (e < 10 || (e > 30 && e < 180))) return { ...n, answer: 'too_soon' }; p.tap = { kind: p_args.kind, at: n.at }; return { ...now(p), answer: 'waiting' } }
   if (p_what === 'settings') { for (const k of ['asleep', 'rough', 'back', 'hello', 'rough_under_min', 'tz']) if (p_args[k] !== undefined) p.pings[k] = p_args[k]; if ('rough_at' in p_args) p.pings.rough_at = p_args.rough_at; return p.pings }
   if (p_what === 'sign_out') phones.delete(p_key)
   return { ok: true }
