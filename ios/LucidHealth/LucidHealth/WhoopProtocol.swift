@@ -89,6 +89,9 @@ enum StrapHapticReason: String, CaseIterable {
     case debugTest         = "debug_test"
     case tapConfirm        = "tap_confirm"
     case presetTest        = "preset_test"
+    case heartTest         = "heart_test"
+
+    var isHeart: Bool { self == .partnerTouch || self == .heartTest }
 }
 
 /// When the strap serves history and when live pulse runs. The strap does one or the other, so the pulse
@@ -153,7 +156,8 @@ enum StrapHapticGate {
         allowNapWake: Bool = true,
         allowPartnerTouch: Bool = false,
         allowTapConfirm: Bool = false,
-        allowPresetTest: Bool = false
+        allowPresetTest: Bool = false,
+        allowHeartTest: Bool = false
     ) -> Bool {
         switch reason {
         case .smartAlarm: return true
@@ -161,6 +165,7 @@ enum StrapHapticGate {
         case .partnerTouch: return allowPartnerTouch
         case .tapConfirm: return allowTapConfirm
         case .presetTest: return allowPresetTest
+        case .heartTest:  return allowHeartTest
         default:          return false
         }
     }
@@ -169,7 +174,7 @@ enum StrapHapticGate {
     /// get the one-byte command, whatever a caller passes. The short buzzes must name their loops.
     static func packet(reason: StrapHapticReason, patternId: UInt8, loops: UInt8?) -> Data? {
         switch reason {
-        case .tapConfirm, .partnerTouch, .presetTest:
+        case .tapConfirm, .partnerTouch, .presetTest, .heartTest:
             guard let loops, loops > 0 else { return nil }
             return WhoopProtocol.loopHapticsPacket(patternId: patternId, loops: loops)
         default:
@@ -202,9 +207,76 @@ enum PartnerTouchKind: String, CaseIterable, Equatable {
         now.timeIntervalSince(plannedAt) <= maxLateSec
     }
 
-    var selfMotorQuietSec: TimeInterval {
+}
+
+/// How she pressed her heart, as buzzes the strap can play. One loop of pattern 0 runs 0.76 s and can't be made
+/// shorter, so a hold becomes a row of loops, and quick taps move apart until each one can be felt.
+struct HeartRhythm: Equatable {
+    struct Burst: Equatable {
+        let start: Double
+        let loops: UInt8
+    }
+
+    static let loopSec: Double = 0.756
+    static let gapSec: Double = 0.5
+    static let maxPresses = 6
+    static let maxLoops = 7
+
+    let bursts: [Burst]
+
+    /// An older version of her app sends only the kind.
+    init(kind: PartnerTouchKind) {
+        bursts = kind.bursts.map { Burst(start: $0.start, loops: $0.loops) }
+    }
+
+    /// [start, length] of every press in milliseconds. nil when the list makes no sense, then the kind plays.
+    init?(presses: Any?) {
+        guard let list = presses as? [[NSNumber]], (1...Self.maxPresses).contains(list.count),
+              list.allSatisfy({ $0.count == 2 }) else { return nil }
+        let zero = list[0][0].doubleValue
+        var out: [Burst] = []
+        var free: Double = 0
+        for press in list {
+            let at: Double = (press[0].doubleValue - zero) / 1000
+            let sec: Double = press[1].doubleValue / 1000
+            guard at >= 0, at <= 10, sec > 0, sec <= 10 else { return nil }
+            let loops = min(Self.maxLoops, max(1, Int((sec / Self.loopSec).rounded())))
+            let start = max(at, free)
+            out.append(Burst(start: start, loops: UInt8(loops)))
+            free = start + Double(loops) * PartnerTouchKind.loopSlotSec + Self.gapSec
+        }
+        bursts = out
+    }
+
+    /// The motor may run until here. A tap of his in this time is his answer.
+    var quietSec: TimeInterval {
         guard let last = bursts.last else { return 2 }
-        return last.start + Double(last.loops) * Self.loopSlotSec + 0.75
+        return last.start + Double(last.loops) * PartnerTouchKind.loopSlotSec + 0.75
+    }
+
+    var label: String { bursts.map { String($0.loops) }.joined(separator: "+") }
+
+    /// The buzz is stopped by hand only when the strap ignored the loop count.
+    static func netSec(loops: UInt8) -> TimeInterval { max(3, Double(loops) * PartnerTouchKind.loopSlotSec + 1.4) }
+
+    /// The motor's own shake can read as a double tap (41 of 1,024 buzzes, within 0.7 s). With up to six buzzes in a
+    /// row that would tell her "he tapped back" for one heart in five.
+    static func isMotorTap(tapAt: Double?, buzzAt: Double?) -> Bool {
+        guard let tapAt, let buzzAt else { return false }
+        return tapAt >= buzzAt && tapAt - buzzAt <= 0.7
+    }
+}
+
+/// What he can feel from the card. Nothing is sent to anyone.
+enum HeartTest: String, CaseIterable {
+    case tap, hold, three
+
+    var presses: [[Int]] {
+        switch self {
+        case .tap:   return [[0, 90]]
+        case .hold:  return [[0, 3000]]
+        case .three: return [[0, 90], [320, 90], [650, 90]]
+        }
     }
 }
 
@@ -413,6 +485,8 @@ struct LoopBuzzWatch {
     private var sent: Sent?
     private var lastId = 0
     private var firedAt: Double?
+    /// Start of the last buzz of a heart, strap time. Outlives the buzz: the shake reads as a tap a moment later.
+    private(set) var heartAt: Double?
 
     static let maxClockGapSec: Double = 10
 
@@ -466,6 +540,7 @@ struct LoopBuzzWatch {
         guard let sent, let e = Self.parse(data), e.tail.count >= 2, e.tail[0] == sent.patternId,
               abs(e.at - sent.at.timeIntervalSince1970) <= Self.maxClockGapSec else { return nil }
         firedAt = e.at
+        if sent.reason.isHeart { heartAt = e.at }
         return e.tail[1] > sent.loops ? (sent.reason, e.tail[1]) : nil
     }
 
@@ -492,6 +567,7 @@ enum DoubleTapRouter {
         isAlarmRinging: Bool,
         lastAlarmSilenceAt: Date? = nil,
         tickQuietUntil: Date? = nil,
+        heartBuzzAt: Double? = nil,
         lastTapUnix: UInt32? = nil,
         rawData: Data,
         now: Date = Date()
@@ -506,9 +582,13 @@ enum DoubleTapRouter {
            now.timeIntervalSince(silencedAt) < postAlarmBounceSec {
             return .dropIgnoredTap(reason: "post_alarm_bounce")
         }
-        // Only the tick holds taps back. A tap while her heart still buzzes is his answer, and the strap ends the buzz itself.
+        // The tick holds taps back, and so does the first moment of each buzz of her heart. Any other tap while her heart
+        // still buzzes is his answer, and the strap ends the buzz itself.
         if let quietUntil = tickQuietUntil, now < quietUntil {
             return .dropIgnoredTap(reason: "tick_motor_active")
+        }
+        if HeartRhythm.isMotorTap(tapAt: LoopBuzzWatch.strapTime(rawData), buzzAt: heartBuzzAt) {
+            return .dropIgnoredTap(reason: "heart_motor")
         }
         return .emitRawOnly(strapUnix: strapUnix)
     }

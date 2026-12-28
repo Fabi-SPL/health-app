@@ -5109,6 +5109,7 @@ extension SupabaseClient {
     struct PartnerNextTouch: Equatable {
         let id: String
         let kind: PartnerTouchKind
+        let rhythm: HeartRhythm
         let requestedAt: Date
     }
 
@@ -5134,7 +5135,8 @@ extension SupabaseClient {
                   let kind = PartnerTouchKind(rawValue: kindRaw) else {
                 return nil
             }
-            return PartnerNextTouch(id: id, kind: kind, requestedAt: requestedAt)
+            let rhythm = HeartRhythm(presses: obj["presses"]) ?? HeartRhythm(kind: kind)
+            return PartnerNextTouch(id: id, kind: kind, rhythm: rhythm, requestedAt: requestedAt)
         } catch {
             return nil
         }

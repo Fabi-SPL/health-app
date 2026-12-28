@@ -435,11 +435,37 @@ private struct TapBuzzCard: View {
                         .opacity(blocked == nil ? 1 : 0.45)
                 }
             }
+            Text("Her heart: a hold buzzes about as long as she holds, every tap is its own buzz. Try it, nothing is sent.")
+                .font(V3Font.text(13)).foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 16).padding(.bottom, 12)
+            HStack(spacing: 8) {
+                heart(.tap, "Short tap", "1 buzz")
+                heart(.hold, "3 s hold", "about 3 s")
+                heart(.three, "3 taps", "3 buzzes")
+            }
+            .disabled(blocked != nil)
+            .opacity(blocked == nil ? 1 : 0.45)
             Text(footer)
                 .font(V3Font.text(12)).foregroundStyle(V3.t2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 12)
         }
+    }
+
+    private func heart(_ test: HeartTest, _ title: String, _ detail: String) -> some View {
+        Button { bleManager.playHeartTest(test) } label: {
+            VStack(spacing: 3) {
+                Text(title).font(V3Font.text(14, .semibold)).foregroundStyle(V3.t1)
+                Text(detail).font(V3Font.text(11)).foregroundStyle(V3.t2)
+            }
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(V3.card2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Feel her \(title), \(detail)")
     }
 
     private func tile(_ id: Int, _ title: String, _ detail: String) -> some View {
