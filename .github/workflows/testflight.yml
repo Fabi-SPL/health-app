@@ -9,7 +9,7 @@ name: TestFlight Health
 
 on:
   push:
-    branches-ignore: ['redesign/**']
+    branches: [main]
     paths:
       - 'ios/LucidHealth/**'
       - '.github/workflows/testflight.yml'
