@@ -560,8 +560,8 @@ func tick(preset: UInt8? = 0, age: TimeInterval = 0.4, gate: PartnerTouchBlockRe
 }
 check("tick: a live tap while awake buzzes", tick() == nil && tick(since: 3.1) == nil)
 check("tick: never asleep; not known buzzes, a double tap is his own hand", tick(sleep: .asleep) == "asleep" && tick(sleep: .unknown) == nil)
-check("tick: starts on preset 1, the way back from one that runs too long is the short one",
-      TapTick.firstPreset == 1 && TapTick.safePreset == 0 && TapTick.presets.contains(TapTick.firstPreset) && tick(preset: TapTick.firstPreset) == nil)
+check("tick: starts on preset 0, the way back from one that runs too long is the short one",
+      TapTick.firstPreset == 0 && TapTick.safePreset == 0 && TapTick.presets.contains(TapTick.firstPreset) && tick(preset: TapTick.firstPreset) == nil)
 check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link all hold it, with their name",
       [PartnerTouchBlockReason.alarmRinging, .napActive, .workoutActive, .historySyncing, .strapOffWrist, .missingOrStalePulse, .notStreaming].allSatisfy { tick(gate: $0) == $0.rawValue })
 check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200) == "late_tap" && tick(age: -60) == "late_tap")

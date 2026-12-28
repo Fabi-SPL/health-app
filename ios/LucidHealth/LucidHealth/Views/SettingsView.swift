@@ -434,7 +434,7 @@ private struct TapBuzzCard: View {
     }
 
     private func length(_ id: Int) -> String {
-        if isShot { return [0: "0.8 s", 1: "0.6 s", 4: "over 3 s"][id] ?? "not felt yet" }
+        if isShot { return [0: "0.8 s", 1: "over 3 s"][id] ?? "not felt yet" }
         return bleManager.tapPresetLengths[id] ?? "not felt yet"
     }
 
