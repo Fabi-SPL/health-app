@@ -93,7 +93,21 @@ echo "$HEART" | has 'asyncAfter(wallDeadline:' || fail "the pause inside a heart
 code "$BLE" | awk '/private func cancelPartnerTouchSequence\(/{p=1} /private func deliveredPartnerTouchSnapshot\(/{p=0} p' | has 'heartPlayer = nil' || fail "an alarm or his tap leaves the rest of a heart waiting"
 [ "$(echo "$RAMP" | grep -n 'dropWaitingStops()' | head -1 | cut -d: -f1)" -lt "$(echo "$RAMP" | grep -n 'sendHapticRaw(0' | head -1 | cut -d: -f1)" ] || fail "a waiting stop can cut the first buzz of an alarm"
 [ "$(code "$BLE" | grep -c 'stopHapticWorkItems')" = "4" ] || fail "waiting stops are touched outside their lock"
+[ "$(code "$BLE" | awk '/didDisconnectPeripheral peripheral/{p=1} /packet_kinds_summary/{p=0} p' | grep -c 'cancelPartnerTouchSequence(stopMotor: false)')" = "1" ] || fail "a lost link leaves the rest of a heart waiting"
+[ "$(code "$BLE" | awk '/private func noteBuzzStarted\(/{p=1} /private func noteBuzzEnded\(/{p=0} p' | grep -c 'heartPlayer = nil\|forceStopHaptics()')" = "2" ] || fail "a heart with too many loops runs on"
+code "$BLE" | awk '/private func sendLoopBuzz\(/{p=1} /private func noteBuzzStarted\(/{p=0} p' | has 'if running { self.heartPlayer = nil }' || fail "the emergency stop lets the next buzz of a heart follow"
+CONFIRM=$(code "$BLE" | awk '/private func confirmTap\(/{p=1} /private static var activeTapTickPreset/{p=0} p')
+echo "$CONFIRM" | has 'let sleep = wristSleep.state(at: now)' && echo "$CONFIRM" | has '^ *sleep: sleep,' || fail "the tap buzz no longer asks if he sleeps"
 echo "ok   static guard: one sender for short buzzes, tap saved before its buzz, alarm and I'm awake untouched, hearts on the wall clock"
+
+# A crossing or a move wakes the app in the middle of the night. It may write a place, never touch the strap or an alarm.
+LOC=ios/LucidHealth/LucidHealth/Services/LocationReporter.swift
+code "$LOC" | has 'func saveLocations' || fail "LocationReporter moved, its guard reads nothing"
+[ "$(code "$LOC" | grep -ciE 'bleManager|CBCentral|CBPeripheral|haptic|stopAlarm|smartWake|isAlarmRinging|AVAudio|\.post\(name:' || true)" = "0" ] || fail "a location wake-up reaches the strap, the alarm or the sound"
+START=$(code "$LOC" | awk '/^    func start\(\)/{p=1} /^    func turn\(on/{p=0} p')
+echo "$START" | has 'guard isOn, authStatus == .authorizedAlways else { return }' || fail "location starts without his switch or without Always"
+[ "$(echo "$START" | grep -c 'requestLocation\|startUpdatingLocation\|allowsBackgroundLocationUpdates')" = "0" ] || fail "location runs all the time, that eats the battery"
+echo "ok   static guard: a location wake-up only writes a place"
 
 OUT=$(mktemp -d)
 {
@@ -435,6 +449,7 @@ func loops(_ json: String) -> [UInt8]? { rhythm(json)?.bursts.map(\.loops) }
 func starts(_ json: String) -> [Double]? { rhythm(json)?.bursts.map { ($0.start * 100).rounded() / 100 } }
 check("a longer hold is a longer buzz: tap 1 loop, 1.5 s 2, 3 s 4, 5 s 7",
       loops("[[0,80]]") == [1] && loops("[[0,1500]]") == [2] && loops("[[0,3000]]") == [4] && loops("[[0,5000]]") == [7])
+check("the longest press the phone takes, 10 s, still ends after 7 loops", loops("[[0,10000]]") == [7])
 check("no hold is off by more than 0.4 s from what she held, from 0.76 s to 5 s",
       stride(from: 760, through: 5000, by: 20).allSatisfy { ms in
           guard let l = loops("[[0,\(ms)]]")?.first else { return false }
