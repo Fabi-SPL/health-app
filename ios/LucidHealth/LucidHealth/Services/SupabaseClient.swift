@@ -5173,6 +5173,27 @@ extension SupabaseClient {
         }
     }
 
+    /// What became of one double tap on her side: answer, hello, near, kept. Nil while the server does not have it.
+    func partnerTapFate(strapUnix: UInt32) async -> String? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken,
+                  let url = URL(string: "\(baseURL)/rest/v1/rpc/partner_tap_fate") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 5.0
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["p_unix": Int(strapUnix)])
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300 else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String
+        } catch {
+            return nil
+        }
+    }
+
     private func decodeSleepLights(_ p: [String: Any]) -> SleepLightsStatus {
         SleepLightsStatus(
             enabled: (p["enabled"] as? Bool) ?? true,

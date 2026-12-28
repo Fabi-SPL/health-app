@@ -398,6 +398,7 @@ struct DiagnosticsView: View {
 /// Plays each strap preset once and keeps the last one picked as the buzz after a double tap.
 private struct TapBuzzCard: View {
     @ObservedObject var bleManager: BLEManager
+    @State private var atHers: String?
 
     private var isShot: Bool { LucidScreen.current == .strapBuzz }
 
@@ -415,11 +416,18 @@ private struct TapBuzzCard: View {
     }
 
     private var lastTap: String? {
-        if isShot { return "Your double tap at 14:32 went out." }
+        if isShot { return "Your double tap at 14:32 reached her: Fabi thought of you." }
         guard let at = bleManager.lastDoubleTap, let fate = bleManager.lastTapFate() else { return nil }
         let t = at.formatted(date: .omitted, time: .shortened)
         switch fate {
-        case .sent:    return "Your double tap at \(t) went out."
+        case .sent:
+            switch atHers {
+            case "answer": return "Your double tap at \(t) reached her: you tapped back."
+            case "hello":  return "Your double tap at \(t) reached her: Fabi thought of you."
+            case "near":   return "Your double tap at \(t) came within a minute of the one before. She got one."
+            case "kept":   return "Your double tap at \(t) stayed here. Asleep, in sport or right after an alarm none goes to her."
+            default:       return "Your double tap at \(t) went out."
+            }
         case .waiting: return "Your double tap at \(t) is saved. It goes out as soon as the phone is online."
         case .lost:    return "Your double tap at \(t) did not go out."
         }
@@ -453,6 +461,10 @@ private struct TapBuzzCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 14)
                 }
+            }
+            .task(id: bleManager.lastDoubleTap) {
+                atHers = nil
+                atHers = await bleManager.lastTapAtHers()
             }
             Text("Her heart: a hold buzzes about as long as she holds, every tap is its own buzz. Try it, nothing is sent.")
                 .font(V3Font.text(13)).foregroundStyle(V3.t2)

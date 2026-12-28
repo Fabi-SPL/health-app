@@ -4546,6 +4546,17 @@ extension BLEManager: CBPeripheralDelegate {
         lastDoubleTap.map { supabase.doubleTapFate(strapUnix: UInt32($0.timeIntervalSince1970)) }
     }
 
+    /// The same tap, seen from her side. Asks a few times, the tap needs a moment to get there.
+    func lastTapAtHers() async -> String? {
+        guard let at = lastDoubleTap else { return nil }
+        for _ in 0..<6 {
+            if let fate = await supabase.partnerTapFate(strapUnix: UInt32(at.timeIntervalSince1970)) { return fate }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if Task.isCancelled { return nil }
+        }
+        return nil
+    }
+
     private func switchTapTickOff(why: String) {
         UserDefaults.standard.set(Self.appBuild, forKey: Self.tapTickTooLongKey)
         evt("tap_tick_off", why)
