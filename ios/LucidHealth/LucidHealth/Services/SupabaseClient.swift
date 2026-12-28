@@ -5135,7 +5135,7 @@ extension SupabaseClient {
                   let kind = PartnerTouchKind(rawValue: kindRaw) else {
                 return nil
             }
-            let rhythm = HeartRhythm(presses: obj["presses"]) ?? HeartRhythm(kind: kind)
+            let rhythm = HeartRhythm(presses: obj["presses"], loopMs: obj["loop_ms"]) ?? HeartRhythm(kind: kind)
             return PartnerNextTouch(id: id, kind: kind, rhythm: rhythm, requestedAt: requestedAt)
         } catch {
             return nil

@@ -71,6 +71,7 @@ class BLEManager: NSObject, ObservableObject {
     @Published var tapPresetLengths: [Int: String] = [:]
     private var presetBeforeTest: Int = 0
     private var loopBuzzWatch = LoopBuzzWatch()                // under partnerTouchLock
+    private var heartPlayer: HeartPlayer?                      // under partnerTouchLock
     private var tickQuietUntil: Date = .distantPast            // bleQueue
     private var lastTapTickAt: Date?                           // bleQueue
     private var lastTapUnix: UInt32?                           // bleQueue
@@ -467,7 +468,7 @@ class BLEManager: NSObject, ObservableObject {
     /// every item here — this is what makes the alarm actually stoppable
     /// instead of running its fixed ~80s script no matter what.
     private var wakeRampWorkItems: [DispatchWorkItem] = []
-    private var stopHapticWorkItems: [DispatchWorkItem] = []
+    private var stopHapticWorkItems: [DispatchWorkItem] = []   // under partnerTouchLock
 
     static let lastImAwakeAtKey = "lucid_last_im_awake_at"
     static let lastSmartWakeArmedAtKey = "lucid_last_smart_wake_armed_at"
@@ -2712,11 +2713,19 @@ class BLEManager: NSObject, ObservableObject {
         _ = writeStrapHaptic(patternId: patternId, reason: reason, caller: caller)
     }
 
+    /// The second and third stop command follow 0.1 and 0.2 s after the first. They must not hit a buzz that starts meanwhile.
+    private func dropWaitingStops() {
+        partnerTouchLock.lock()
+        let items = stopHapticWorkItems
+        stopHapticWorkItems.removeAll()
+        partnerTouchLock.unlock()
+        items.forEach { $0.cancel() }
+    }
+
     internal func forceStopHaptics() {
         hapticStopTimer?.cancel()
         hapticStopTimer = nil
-        stopHapticWorkItems.forEach { $0.cancel() }
-        stopHapticWorkItems.removeAll()
+        dropWaitingStops()
         guard let p = peripheral, let c = cmdToStrap else {
             log("Cannot stop haptics — not connected")
             return
@@ -2731,7 +2740,9 @@ class BLEManager: NSObject, ObservableObject {
                     guard let self, let p2 = self.peripheral, let c2 = self.cmdToStrap else { return }
                     p2.writeValue(pkt, for: c2, type: .withResponse)
                 }
+                partnerTouchLock.lock()
                 stopHapticWorkItems.append(item)
+                partnerTouchLock.unlock()
                 bleQueue.asyncAfter(deadline: .now() + Double(idx) * 0.1, execute: item)
             }
         }
@@ -4368,7 +4379,6 @@ extension BLEManager: CBPeripheralDelegate {
             isAlarmRinging: isAlarmRinging,
             lastAlarmSilenceAt: doubleTapDebounce == .distantPast ? nil : doubleTapDebounce,
             tickQuietUntil: tickQuietUntil,
-            heartBuzzAt: heartBuzzAtSnapshot(),
             lastTapUnix: lastTapUnix,
             rawData: packet.data,
             now: now
@@ -4393,8 +4403,12 @@ extension BLEManager: CBPeripheralDelegate {
             lastTapUnix = strapUnix
             // His answer came while her heart still buzzed: the second half is dropped, or it would read as a new heart.
             if let until = partnerMotorQuietUntilSnapshot(), now < until {
+                partnerTouchLock.lock()
+                let buzzAt = loopBuzzWatch.lastStartAt
+                partnerTouchLock.unlock()
                 cancelPartnerTouchSequence(stopMotor: false)
-                evt("partner_touch_answered", "during=true")
+                let ms = LoopBuzzWatch.strapTime(packet.data).flatMap { tap in buzzAt.map { Int(((tap - $0) * 1000).rounded()) } }
+                evt("partner_touch_answered", "during=true ms_after_buzz=\(ms.map { String($0) } ?? "unknown")")
             }
             // Writes the tap to disk before it returns, so the buzz never confirms a tap that a crash could still lose.
             supabase.pushWhoopEvent(
@@ -4474,6 +4488,7 @@ extension BLEManager: CBPeripheralDelegate {
             guard let self, !self.isAlarmRinging else { return }
             self.partnerTouchLock.lock()
             let running = self.loopBuzzWatch.waitsForEnd(of: id)
+            if running { self.heartPlayer = nil }
             self.partnerTouchLock.unlock()
             if running { self.forceStopHaptics() }
         }
@@ -4493,6 +4508,11 @@ extension BLEManager: CBPeripheralDelegate {
         guard let more else { return }
         if !more.reason.isHeart { tickQuietUntil = max(tickQuietUntil, Date().addingTimeInterval(TapTick.quietIfLongSec)) }
         evt("loop_buzz_wrong", "reason=\(more.reason.rawValue) strap_loops=\(more.loops)")
+        guard more.reason.isHeart else { return }
+        partnerTouchLock.lock()
+        heartPlayer = nil
+        partnerTouchLock.unlock()
+        forceStopHaptics()
     }
 
     private func noteBuzzEnded(_ data: Data) {
@@ -4503,6 +4523,7 @@ extension BLEManager: CBPeripheralDelegate {
         if !length.reason.isHeart { tickQuietUntil = Date().addingTimeInterval(TapTick.afterEndSec) }
         let sec = String(format: "%.2f", length.seconds)
         evt("loop_buzz_end", "reason=\(length.reason.rawValue) preset=\(length.patternId) loops=\(length.loops) seconds=\(sec) stopped=\(length.stopped)")
+        if length.reason.isHeart { playNextBurst(stopped: length.stopped) }
         let tooLong = length.seconds > TapTick.tooLongSec
         if length.reason == .tapConfirm && tooLong { switchTapTickOff(why: "the strap buzzed \(sec) s") }
         guard length.reason == .presetTest else { return }
@@ -5363,6 +5384,7 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
         cancelPartnerTouchSequence(stopMotor: false)
+        dropWaitingStops()
         lastAlarmFireAt = Date()
         let canBuzz = self.peripheral != nil && self.cmdToStrap != nil
         self.evt("alarm_fired", "\(reasonLabel) canBuzz=\(canBuzz) hr=\(self.heartRate) batt=\(Int(self.battery))%")
@@ -5705,18 +5727,13 @@ extension BLEManager: CBPeripheralDelegate {
         return partnerMotorQuietUntil == .distantPast ? nil : partnerMotorQuietUntil
     }
 
-    private func heartBuzzAtSnapshot() -> Double? {
-        partnerTouchLock.lock()
-        defer { partnerTouchLock.unlock() }
-        return loopBuzzWatch.heartAt
-    }
-
     private func cancelPartnerTouchSequence(stopMotor: Bool) {
         partnerTouchLock.lock()
         let items = partnerTouchWorkItems
         partnerTouchWorkItems.removeAll()
         partnerMotorQuietUntil = .distantPast
         loopBuzzWatch.reset()
+        heartPlayer = nil
         partnerTouchLock.unlock()
         items.forEach { $0.cancel() }
         if stopMotor { forceStopHaptics() }
@@ -5815,38 +5832,55 @@ extension BLEManager: CBPeripheralDelegate {
     private func playHeart(_ rhythm: HeartRhythm, reason: StrapHapticReason, now: Date) -> Bool {
         guard let first = rhythm.bursts.first else { return false }
         cancelPartnerTouchSequence(stopMotor: false)
+        dropWaitingStops()
         partnerTouchLock.lock()
         partnerMotorQuietUntil = now.addingTimeInterval(rhythm.quietSec)
+        heartPlayer = HeartPlayer(rhythm: rhythm, reason: reason, began: now)
         partnerTouchLock.unlock()
         guard sendLoopBuzz(patternId: 0, loops: first.loops, reason: reason) else {
-            partnerTouchLock.lock()
-            partnerMotorQuietUntil = .distantPast
-            partnerTouchLock.unlock()
+            cancelPartnerTouchSequence(stopMotor: false)
             return false
         }
-
-        // Wall clock: the default clock stands still while the phone sleeps.
-        let startedAt = DispatchWallTime.now()
-        let began = Date()
-        for burst in rhythm.bursts.dropFirst() {
-            let plannedAt = began.addingTimeInterval(burst.start)
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                let late = Date().timeIntervalSince(plannedAt)
-                let gate = self.evaluateLocalPartnerTouchGate(now: Date())
-                guard PartnerTouchKind.stillFits(plannedAt: plannedAt, now: Date()), gate == .allowed else {
-                    self.evt("partner_touch_half_dropped", "loops=\(rhythm.label) late=\(String(format: "%.1f", late)) gate=\(gate.rawValue)")
-                    self.cancelPartnerTouchSequence(stopMotor: false)
-                    return
-                }
-                _ = self.sendLoopBuzz(patternId: 0, loops: burst.loops, reason: reason)
-            }
-            partnerTouchLock.lock()
-            partnerTouchWorkItems.append(item)
-            partnerTouchLock.unlock()
-            bleQueue.asyncAfter(wallDeadline: startedAt + burst.start, execute: item)
-        }
         return true
+    }
+
+    /// The strap reported the end of a buzz of her heart. Only a buzz that ran out lets the next one go.
+    private func playNextBurst(stopped: Bool) {
+        let now = Date()
+        partnerTouchLock.lock()
+        let next = heartPlayer?.ended(stopped: stopped, now: now)
+        let player = heartPlayer
+        if let next {
+            partnerMotorQuietUntil = next.quietUntil
+        } else {
+            heartPlayer = nil
+        }
+        partnerTouchLock.unlock()
+        guard let player else { return }
+        guard let next else {
+            if !player.isOver { evt("partner_touch_half_dropped", "loops=\(player.rhythm.label) played=\(player.played) why=\(stopped ? "stopped" : "too_long")") }
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.partnerTouchLock.lock()
+            let current = self.heartPlayer?.began == player.began
+            self.partnerTouchLock.unlock()
+            guard current else { return }
+            let gate = self.evaluateLocalPartnerTouchGate(now: Date(), downloading: self.isDownloadingHistory)
+            let fits = PartnerTouchKind.stillFits(plannedAt: next.at, now: Date())
+            guard fits, gate == .allowed else {
+                self.evt("partner_touch_half_dropped", "loops=\(player.rhythm.label) played=\(player.played - 1) why=\(fits ? gate.rawValue : "late")")
+                self.cancelPartnerTouchSequence(stopMotor: false)
+                return
+            }
+            if !self.sendLoopBuzz(patternId: 0, loops: next.loops, reason: player.reason) { self.cancelPartnerTouchSequence(stopMotor: false) }
+        }
+        partnerTouchLock.lock()
+        partnerTouchWorkItems.append(item)
+        partnerTouchLock.unlock()
+        // Wall clock: the default clock stands still while the phone sleeps.
+        bleQueue.asyncAfter(wallDeadline: .now() + max(0, next.at.timeIntervalSince(now)), execute: item)
     }
 
     /// From the card: what a short tap, a hold and three taps of hers feel like. Nothing is sent to anyone.

@@ -88,7 +88,11 @@ HEART=$(code "$BLE" | awk '/private func deliverPartnerTouchIfEligible\(/{p=1} /
 echo "$HEART" | has 'asyncAfter(wallDeadline:' || fail "the pause inside a heart is off the wall clock"
 [ "$(echo "$HEART" | grep -c 'forceStopHaptics\|asyncAfter(deadline:')" = "0" ] || fail "a heart is ended by a timed stop again"
 [ "$(code "$BLE" | grep -c 'wallDeadline: .now() + HeartRhythm.netSec(loops: loops)')" = "1" ] || fail "the emergency stop would cut a long hold"
-[ "$(code "$BLE" | grep -c 'heartBuzzAt: heartBuzzAtSnapshot()')" = "1" ] || fail "the shake of her heart reads as his answer again"
+[ "$(code "$BLE" | grep -c 'playNextBurst(stopped:')" = "2" ] && code "$BLE" | awk '/private func noteBuzzEnded\(/{p=1} /private func switchTapTickOff\(/{p=0} p' | has 'playNextBurst(stopped: length.stopped)' || fail "a buzz of her heart no longer waits for the end of the one before"
+[ "$(code "$BLE" | grep -c 'rhythm.bursts.dropFirst()')" = "0" ] || fail "the buzzes of a heart are planned ahead again"
+code "$BLE" | awk '/private func cancelPartnerTouchSequence\(/{p=1} /private func deliveredPartnerTouchSnapshot\(/{p=0} p' | has 'heartPlayer = nil' || fail "an alarm or his tap leaves the rest of a heart waiting"
+[ "$(echo "$RAMP" | grep -n 'dropWaitingStops()' | head -1 | cut -d: -f1)" -lt "$(echo "$RAMP" | grep -n 'sendHapticRaw(0' | head -1 | cut -d: -f1)" ] || fail "a waiting stop can cut the first buzz of an alarm"
+[ "$(code "$BLE" | grep -c 'stopHapticWorkItems')" = "4" ] || fail "waiting stops are touched outside their lock"
 echo "ok   static guard: one sender for short buzzes, tap saved before its buzz, alarm and I'm awake untouched, hearts on the wall clock"
 
 OUT=$(mktemp -d)
@@ -462,20 +466,50 @@ check("a broken list is no rhythm, then the kind plays as before",
       ["[]", "{}", "5", "[[0]]", "[[0,80,1]]", "[[0,\"80\"]]", "[[0,0]]", "[[0,-5]]", "[[0,80],[-10,80]]", "[[0,99999]]", "[[0,80],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1]]"].allSatisfy { rhythm($0) == nil } &&
       HeartRhythm(presses: nil) == nil && HeartRhythm(kind: .beat).bursts.map(\.loops) == [2, 2] && HeartRhythm(kind: .double).bursts.map(\.start) == [0, 1.3])
 check("the emergency stop never cuts a hold and still ends a buzz that ignores its loops",
-      (1...7).allSatisfy { HeartRhythm.netSec(loops: $0) >= Double($0) * HeartRhythm.loopSec + 1.2 && HeartRhythm.netSec(loops: $0) <= 7.1 } && HeartRhythm.netSec(loops: 1) == 3)
+      (1...7).allSatisfy { HeartRhythm.netSec(loops: $0) >= Double($0) * HeartRhythm.loopSec + 1.2 && HeartRhythm.netSec(loops: $0) <= 9.2 } && HeartRhythm.netSec(loops: 1) == 3)
 check("the card plays exactly what her app sends: 1 loop, 4 loops, 1+1+1",
       HeartTest.allCases.map { HeartRhythm(presses: $0.presses)?.label ?? "" } == ["1", "4", "1+1+1"])
-let buzzAt = Double(0x65a0bb1c) + 4208.0 / 32768.0 - 0.5
-check("the shake of her own buzz is no answer, a tap 0.8 s into it is, and an alarm still stops on any tap",
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, heartBuzzAt: buzzAt, rawData: hexData("001cbba06570100000"), now: t0) == .dropIgnoredTap(reason: "heart_motor") &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, heartBuzzAt: buzzAt - 0.3, rawData: hexData("001cbba06570100000"), now: t0) == .emitRawOnly(strapUnix: 0x65a0bb1c) &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, heartBuzzAt: buzzAt + 0.6, rawData: hexData("001cbba06570100000"), now: t0) == .emitRawOnly(strapUnix: 0x65a0bb1c) &&
-      DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, heartBuzzAt: buzzAt, rawData: hexData("001cbba06570100000"), now: t0) == .silenceRingingAlarm)
-check("only a heart arms that, never the tick, and it outlives the end of the buzz", {
-    let raw = hexData("0010bca06590330400000f0000"), at = Date(timeIntervalSince1970: Double(0x65a0bc10) + 0.4)
-    var heart = LoopBuzzWatch(); heart.noteSent(reason: .partnerTouch, patternId: 0, loops: 4, at: at); _ = heart.fired(raw); heart.reset()
-    var tick = LoopBuzzWatch(); tick.noteSent(reason: .tapConfirm, patternId: 0, loops: 1, at: at); _ = tick.fired(raw)
-    return heart.heartAt == LoopBuzzWatch.strapTime(raw) && tick.heartAt == nil
+check("the server can correct the length of one loop, nonsense is ignored",
+      HeartRhythm(presses: [[0, 3000]] as [[NSNumber]], loopMs: 1000)?.label == "3" && HeartRhythm(presses: [[0, 3000]] as [[NSNumber]], loopMs: 600)?.label == "5" &&
+      [0, 299, 1001, -5].allSatisfy { HeartRhythm(presses: [[0, 3000]] as [[NSNumber]], loopMs: $0)?.label == "4" } && HeartRhythm(presses: [[0, 3000]] as [[NSNumber]], loopMs: "x")?.label == "4" &&
+      HeartRhythm(presses: [[0, 90], [320, 90]] as [[NSNumber]], loopMs: 1000).map { abs(($0.bursts.last?.start ?? 0) - 1.54) < 0.001 && $0.quietSec > 3.3 } == true)
+
+// One buzz after the other: the next waits for the end of the last, whatever ends it early drops the rest
+func player(_ json: String) -> HeartPlayer { HeartPlayer(rhythm: rhythm(json)!, reason: .partnerTouch, began: t0) }
+func sec(_ d: Date) -> Double { (d.timeIntervalSince(t0) * 100).rounded() / 100 }
+check("three taps play in turn, each at its planned time when the strap is quick", {
+    var p = player("[[0,90],[320,90],[650,90]]")
+    guard let a = p.ended(stopped: false, now: t0.addingTimeInterval(0.76)), let b = p.ended(stopped: false, now: t0.addingTimeInterval(2.06)) else { return false }
+    return sec(a.at) == 1.3 && a.loops == 1 && sec(b.at) == 2.6 && p.isOver && p.ended(stopped: false, now: t0.addingTimeInterval(3.4)) == nil && a.quietUntil == t0.addingTimeInterval(p.rhythm.quietSec)
+}())
+check("a slow strap moves the rest back, never into a buzz that still runs, and the quiet time moves along", {
+    var p = player("[[0,90],[320,90],[650,90]]")
+    guard let a = p.ended(stopped: false, now: t0.addingTimeInterval(1.4)), let b = p.ended(stopped: false, now: t0.addingTimeInterval(3.1)) else { return false }
+    return sec(a.at) == 1.9 && sec(b.at) == 3.6 && abs(b.quietUntil.timeIntervalSince(t0) - (p.rhythm.quietSec + 1.0)) < 0.001
+}())
+check("a long pause of hers is kept", { var p = player("[[0,90],[4000,90]]"); return p.ended(stopped: false, now: t0.addingTimeInterval(0.8)).map { sec($0.at) } == 4.0 }())
+check("his tap or a stop in buzz 2 of 4 drops the rest", {
+    var p = player("[[0,90],[300,90],[600,90],[900,90]]")
+    guard p.ended(stopped: false, now: t0.addingTimeInterval(0.8)) != nil else { return false }
+    return p.ended(stopped: true, now: t0.addingTimeInterval(1.6)) == nil && !p.isOver && p.played == 2
+}())
+check("a single hold has nothing after it, and a heart that drags on ends after 20 s", {
+    var one = player("[[0,3000]]"), slow = player("[[0,90],[300,90],[600,90]]")
+    return one.ended(stopped: false, now: t0.addingTimeInterval(3)) == nil && one.isOver && slow.ended(stopped: false, now: t0.addingTimeInterval(19.6)) == nil
+}())
+check("the strap says how a buzz ended: ran out, stopped, his tap", {
+    let at = Date(timeIntervalSince1970: Double(0x65a0bc10) + 0.4)
+    return [("00", false), ("01", true), ("02", true)].allSatisfy { code, stopped in
+        var w = LoopBuzzWatch(); w.noteSent(reason: .partnerTouch, patternId: 0, loops: 1, at: at)
+        _ = w.fired(hexData("0010bca06590330400000f0000"))
+        let end = w.ended(hexData("0011bca06500000400" + "01" + code + "0000"))
+        return end?.stopped == stopped && end?.reason.isHeart == true
+    }
+}())
+check("a tap 0.3 s after the start of her buzz counts as his answer, an alarm still stops on any tap", {
+    let tap = hexData("001cbba06570100000")
+    return DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: false, rawData: tap, now: t0) == .emitRawOnly(strapUnix: 0x65a0bb1c) &&
+           DoubleTapRouter.route(isDownloadingHistory: false, isAlarmRinging: true, rawData: tap, now: t0) == .silenceRingingAlarm
 }())
 
 // Her hearts: the strap counts the loops, so no stop has to arrive in time
