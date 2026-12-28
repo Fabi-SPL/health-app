@@ -468,6 +468,16 @@ class SupabaseClient {
         Task { await flushPendingDoubleTaps() }
     }
 
+    enum DoubleTapFate { case sent, waiting, lost }
+
+    func doubleTapFate(strapUnix: UInt32) -> DoubleTapFate {
+        Self.withDoubleTapIO {
+            let box = Self.sharedDoubleTapOutbox
+            if box.pending.contains(where: { $0.strapUnix == strapUnix }) { return .waiting }
+            return box.deliveredStrapUnix.contains(strapUnix) ? .sent : .lost
+        }
+    }
+
     private func alreadyInsertedDoubleTap(strapUnix: UInt32, token: String) async -> Bool {
         let uid = userId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? userId
         let path = "\(baseURL)/rest/v1/whoop_events?select=id&user_id=eq.\(uid)&event_type=eq.double_tap&event_data->>strap_unix=eq.\(strapUnix)&limit=1"
@@ -5109,6 +5119,7 @@ extension SupabaseClient {
     struct PartnerNextTouch: Equatable {
         let id: String
         let kind: PartnerTouchKind
+        let rhythm: HeartRhythm
         let requestedAt: Date
     }
 
@@ -5134,7 +5145,8 @@ extension SupabaseClient {
                   let kind = PartnerTouchKind(rawValue: kindRaw) else {
                 return nil
             }
-            return PartnerNextTouch(id: id, kind: kind, requestedAt: requestedAt)
+            let rhythm = HeartRhythm(presses: obj["presses"], loopMs: obj["loop_ms"]) ?? HeartRhythm(kind: kind)
+            return PartnerNextTouch(id: id, kind: kind, rhythm: rhythm, requestedAt: requestedAt)
         } catch {
             return nil
         }
@@ -5158,6 +5170,27 @@ extension SupabaseClient {
             return ((try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? Bool) ?? false
         } catch {
             return false
+        }
+    }
+
+    /// What became of one double tap on her side: answer, hello, near, kept. Nil while the server does not have it.
+    func partnerTapFate(strapUnix: UInt32) async -> String? {
+        do {
+            try await ensureAuth()
+            guard let token = accessToken,
+                  let url = URL(string: "\(baseURL)/rest/v1/rpc/partner_tap_fate") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 5.0
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["p_unix": Int(strapUnix)])
+            let (data, resp) = try await session.data(for: req)
+            guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) < 300 else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String
+        } catch {
+            return nil
         }
     }
 

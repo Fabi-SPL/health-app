@@ -89,6 +89,9 @@ enum StrapHapticReason: String, CaseIterable {
     case debugTest         = "debug_test"
     case tapConfirm        = "tap_confirm"
     case presetTest        = "preset_test"
+    case heartTest         = "heart_test"
+
+    var isHeart: Bool { self == .partnerTouch || self == .heartTest }
 }
 
 /// When the strap serves history and when live pulse runs. The strap does one or the other, so the pulse
@@ -153,7 +156,8 @@ enum StrapHapticGate {
         allowNapWake: Bool = true,
         allowPartnerTouch: Bool = false,
         allowTapConfirm: Bool = false,
-        allowPresetTest: Bool = false
+        allowPresetTest: Bool = false,
+        allowHeartTest: Bool = false
     ) -> Bool {
         switch reason {
         case .smartAlarm: return true
@@ -161,6 +165,7 @@ enum StrapHapticGate {
         case .partnerTouch: return allowPartnerTouch
         case .tapConfirm: return allowTapConfirm
         case .presetTest: return allowPresetTest
+        case .heartTest:  return allowHeartTest
         default:          return false
         }
     }
@@ -169,7 +174,7 @@ enum StrapHapticGate {
     /// get the one-byte command, whatever a caller passes. The short buzzes must name their loops.
     static func packet(reason: StrapHapticReason, patternId: UInt8, loops: UInt8?) -> Data? {
         switch reason {
-        case .tapConfirm, .partnerTouch, .presetTest:
+        case .tapConfirm, .partnerTouch, .presetTest, .heartTest:
             guard let loops, loops > 0 else { return nil }
             return WhoopProtocol.loopHapticsPacket(patternId: patternId, loops: loops)
         default:
@@ -202,9 +207,112 @@ enum PartnerTouchKind: String, CaseIterable, Equatable {
         now.timeIntervalSince(plannedAt) <= maxLateSec
     }
 
-    var selfMotorQuietSec: TimeInterval {
+}
+
+/// How she pressed her heart, as buzzes the strap can play. One loop of pattern 0 runs 0.76 s and can't be made
+/// shorter, so a hold becomes a row of loops, and quick taps move apart until each one can be felt.
+struct HeartRhythm: Equatable {
+    struct Burst: Equatable {
+        let start: Double
+        let loops: UInt8
+    }
+
+    static let loopSec: Double = 0.756
+    static let gapSec: Double = 0.5
+    static let maxPresses = 6
+    static let maxLoops = 7
+
+    let bursts: [Burst]
+    private let slotSec: Double
+
+    /// An older version of her app sends only the kind.
+    init(kind: PartnerTouchKind) {
+        bursts = kind.bursts.map { Burst(start: $0.start, loops: $0.loops) }
+        slotSec = PartnerTouchKind.loopSlotSec
+    }
+
+    /// [start, length] of every press in milliseconds. nil when the list makes no sense, then the kind plays.
+    /// loopMs: the server may correct the length of one loop once the strap has shown it, without a new build.
+    init?(presses: Any?, loopMs: Any? = nil) {
+        let known = (loopMs as? NSNumber).map { $0.doubleValue / 1000 }.flatMap { (0.3...1.0).contains($0) ? $0 : nil }
+        let loop: Double = known ?? Self.loopSec
+        let slot: Double = max(PartnerTouchKind.loopSlotSec, loop + 0.04)
+        guard let list = presses as? [[NSNumber]], (1...Self.maxPresses).contains(list.count),
+              list.allSatisfy({ $0.count == 2 }) else { return nil }
+        let zero = list[0][0].doubleValue
+        var out: [Burst] = []
+        var free: Double = 0
+        for press in list {
+            let at: Double = (press[0].doubleValue - zero) / 1000
+            let sec: Double = press[1].doubleValue / 1000
+            guard at >= 0, at <= 10, sec > 0, sec <= 10 else { return nil }
+            let loops = min(Self.maxLoops, max(1, Int((sec / loop).rounded())))
+            let start = max(at, free)
+            out.append(Burst(start: start, loops: UInt8(loops)))
+            free = start + Double(loops) * slot + Self.gapSec
+        }
+        bursts = out
+        slotSec = slot
+    }
+
+    /// The motor may run until here. A tap of his in this time is his answer.
+    var quietSec: TimeInterval {
         guard let last = bursts.last else { return 2 }
-        return last.start + Double(last.loops) * Self.loopSlotSec + 0.75
+        return last.start + Double(last.loops) * slotSec + 0.75
+    }
+
+    var label: String { bursts.map { String($0.loops) }.joined(separator: "+") }
+
+    /// The buzz is stopped by hand only when the strap ignored the loop count.
+    static func netSec(loops: UInt8) -> TimeInterval { max(3, Double(loops) * 1.1 + 1.4) }
+}
+
+/// Plays the buzzes of one heart in turn. The next one waits until the strap says the last one ran out: a buzz that
+/// starts while the motor still turns never happened on this strap, so nobody knows what it would do.
+struct HeartPlayer {
+    struct Next: Equatable {
+        let at: Date
+        let loops: UInt8
+        let quietUntil: Date
+    }
+
+    static let longestSec: TimeInterval = 20
+
+    let rhythm: HeartRhythm
+    let reason: StrapHapticReason
+    let began: Date
+    private(set) var played = 1
+
+    init(rhythm: HeartRhythm, reason: StrapHapticReason, began: Date) {
+        self.rhythm = rhythm
+        self.reason = reason
+        self.began = began
+    }
+
+    var isOver: Bool { played >= rhythm.bursts.count }
+
+    /// A buzz has ended. nil: nothing follows, because that was the last one or because his tap or a stop ended it.
+    mutating func ended(stopped: Bool, now: Date) -> Next? {
+        guard !stopped, !isOver else { return nil }
+        let burst = rhythm.bursts[played]
+        let planned = began.addingTimeInterval(burst.start)
+        let at = max(planned, now.addingTimeInterval(HeartRhythm.gapSec))
+        guard at.timeIntervalSince(began) <= Self.longestSec else { return nil }
+        played += 1
+        return Next(at: at, loops: burst.loops, quietUntil: began.addingTimeInterval(at.timeIntervalSince(planned) + rhythm.quietSec))
+    }
+}
+
+/// What he can feel from the card. Nothing is sent to anyone.
+enum HeartTest: String, CaseIterable {
+    case tap, hold, three
+
+    var presses: [[Int]] {
+        switch self {
+        case .tap:   return [[0, 90]]
+        case .hold:  return [[0, 3000]]
+        case .three: return [[0, 90], [320, 90], [650, 90]]
+        }
     }
 }
 
@@ -368,9 +476,13 @@ struct WristSleepRead: Codable, Equatable {
 /// One short buzz right after a double tap: the tap was registered and saved. Nothing about who saw it.
 enum TapTick {
     static let presets: ClosedRange<UInt8> = 0...6
+    /// Until he picks one himself. One loop of preset 0 is 0.76 s, one of preset 1 is 8.4 s, the others nobody has felt.
+    /// When the strap plays his pick too long, preset 0 takes over.
+    static let firstPreset: UInt8 = 0
+    static let safePreset: UInt8 = 0
     static let loops: UInt8 = 1
     static let minGapSec: TimeInterval = 3
-    /// A buzz right after a tap can read as one more tap (41 of 1,024 buzzes, within 0.7 s). Her hearts wait this long too.
+    /// His own third tap lands here. Her hearts wait this long too.
     static let afterEndSec: TimeInterval = 1.5
     /// Counted from the send, in case the strap's end event never comes.
     static let quietSec: TimeInterval = 2.6
@@ -386,14 +498,12 @@ enum TapTick {
         tapAge: TimeInterval,
         gate: PartnerTouchBlockReason,
         sleep: WristSleepRead.State,
-        appActive: Bool,
         sinceLastTick: TimeInterval?
     ) -> String? {
         guard let preset, presets.contains(preset) else { return "off" }
         guard abs(tapAge) <= maxTapAgeSec else { return "late_tap" }
         guard gate == .allowed else { return gate.rawValue }
         if sleep == .asleep { return "asleep" }
-        if sleep == .unknown && !appActive { return "sleep_unknown" }
         if let since = sinceLastTick, since >= 0, since < minGapSec { return "too_soon" }
         return nil
     }
@@ -413,6 +523,8 @@ struct LoopBuzzWatch {
     private var sent: Sent?
     private var lastId = 0
     private var firedAt: Double?
+    /// Start of the last buzz, strap time. Outlives the buzz.
+    private(set) var lastStartAt: Double?
 
     static let maxClockGapSec: Double = 10
 
@@ -466,6 +578,7 @@ struct LoopBuzzWatch {
         guard let sent, let e = Self.parse(data), e.tail.count >= 2, e.tail[0] == sent.patternId,
               abs(e.at - sent.at.timeIntervalSince1970) <= Self.maxClockGapSec else { return nil }
         firedAt = e.at
+        lastStartAt = e.at
         return e.tail[1] > sent.loops ? (sent.reason, e.tail[1]) : nil
     }
 

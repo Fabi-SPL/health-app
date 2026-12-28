@@ -399,6 +399,7 @@ struct DiagnosticsView: View {
 /// Plays each strap preset once and keeps the last one picked as the buzz after a double tap.
 private struct TapBuzzCard: View {
     @ObservedObject var bleManager: BLEManager
+    @State private var atHers: String?
 
     private var isShot: Bool { LucidScreen.current == .strapBuzz }
 
@@ -415,8 +416,26 @@ private struct TapBuzzCard: View {
         return "Stays quiet while you sleep, nap or train, while an alarm rings, and when the phone is out of reach."
     }
 
+    private var lastTap: String? {
+        if isShot { return "Your double tap at 14:32 reached her: Fabi thought of you." }
+        guard let at = bleManager.lastDoubleTap, let fate = bleManager.lastTapFate() else { return nil }
+        let t = at.formatted(date: .omitted, time: .shortened)
+        switch fate {
+        case .sent:
+            switch atHers {
+            case "answer": return "Your double tap at \(t) reached her: you tapped back."
+            case "hello":  return "Your double tap at \(t) reached her: Fabi thought of you."
+            case "near":   return "Your double tap at \(t) came within a minute of the one before. She got one."
+            case "kept":   return "Your double tap at \(t) stayed here. Asleep, in sport or right after an alarm none goes to her."
+            default:       return "Your double tap at \(t) went out."
+            }
+        case .waiting: return "Your double tap at \(t) is saved. It goes out as soon as the phone is online."
+        case .lost:    return "Your double tap at \(t) did not go out."
+        }
+    }
+
     private func length(_ id: Int) -> String {
-        if isShot { return [0: "0.8 s", 1: "over 3 s", 2: "1.0 s"][id] ?? "not felt yet" }
+        if isShot { return [0: "0.8 s", 1: "over 3 s"][id] ?? "not felt yet" }
         return bleManager.tapPresetLengths[id] ?? "not felt yet"
     }
 
@@ -436,11 +455,49 @@ private struct TapBuzzCard: View {
                         .opacity(blocked == nil ? 1 : 0.45)
                 }
             }
+            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                if let line = lastTap {
+                    Text(line)
+                        .font(V3Font.text(13, .semibold)).foregroundStyle(V3.t1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 14)
+                }
+            }
+            .task(id: bleManager.lastDoubleTap) {
+                atHers = nil
+                atHers = await bleManager.lastTapAtHers()
+            }
+            Text("Her heart: a hold buzzes about as long as she holds, every tap is its own buzz. Try it, nothing is sent.")
+                .font(V3Font.text(13)).foregroundStyle(V3.t2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 16).padding(.bottom, 12)
+            HStack(spacing: 8) {
+                heart(.tap, "Short tap", "1 buzz")
+                heart(.hold, "3 s hold", "about 3 s")
+                heart(.three, "3 taps", "3 buzzes")
+            }
+            .disabled(blocked != nil)
+            .opacity(blocked == nil ? 1 : 0.45)
             Text(footer)
                 .font(V3Font.text(12)).foregroundStyle(V3.t2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 12)
         }
+    }
+
+    private func heart(_ test: HeartTest, _ title: String, _ detail: String) -> some View {
+        Button { bleManager.playHeartTest(test) } label: {
+            VStack(spacing: 3) {
+                Text(title).font(V3Font.text(14, .semibold)).foregroundStyle(V3.t1)
+                Text(detail).font(V3Font.text(11)).foregroundStyle(V3.t2)
+            }
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(V3.card2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Feel her \(title), \(detail)")
     }
 
     private func tile(_ id: Int, _ title: String, _ detail: String) -> some View {
