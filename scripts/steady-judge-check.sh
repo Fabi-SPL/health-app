@@ -78,6 +78,10 @@ TAP=$(code "$BLE" | awk '/private func handleDoubleTap\(/{p=1} /private func con
 [ "$(echo "$TAP" | grep -c 'confirmTap(')" = "1" ] || fail "the tap buzz runs outside the plain tap"
 [ "$(echo "$TAP" | grep -n 'cancelPartnerTouchSequence(stopMotor: false)' | head -1 | cut -d: -f1)" -lt "$(echo "$TAP" | grep -n 'confirmTap(' | head -1 | cut -d: -f1)" ] || fail "an answer during her heart no longer drops its second half"
 [ "$(code "$BLE" | grep -c 'tickQuietUntil = Date().addingTimeInterval(TapTick.afterEndSec)')" = "1" ] || fail "the wait after a tick no longer counts from its end"
+TICK=$(code "$BLE" | awk '/private func confirmTap\(/{p=1} /private static var activeTapTickPreset/{p=0} p')
+[ "$(echo "$TICK" | grep -c 'sendLoopBuzz(patternId: preset, loops: TapTick.loops, reason: .tapConfirm)')" = "1" ] && [ "$(echo "$TICK" | grep -c 'for .* in \|while \|repeat ')" = "0" ] || fail "one double tap sends more than one short buzz"
+code "$BLE" | awk '/private static var activeTapTickPreset/{p=1} /private func sendLoopBuzz\(/{p=0} p' | has 'd.object(forKey: tapTickPresetKey) as? Int ?? Int(TapTick.firstPreset)' || fail "preset 0 reads as off, or the start preset is not the one in TapTick"
+code "$BLE" | awk '/private func sendLoopBuzz\(/{p=1} /private func noteBuzzStarted\(/{p=0} p' | has 'if running { self.forceStopHaptics() }' || fail "the emergency stop no longer stops the motor"
 code "$SB" | awk '/func enqueueAndFlushDoubleTap\(/{p=1} /Task \{ await flushPendingDoubleTaps/{p=0} p' | has 'doubleTapIO\.sync' || fail "the tap is no longer written to disk before the call returns"
 RAMP=$(code "$BLE" | awk '/func fireWakeHapticRamp\(/{p=1} /func cancelWakeHapticRamp\(/{p=0} p')
 echo "$RAMP" | has 'cancelPartnerTouchSequence(stopMotor: false)' || fail "an alarm no longer clears short buzzes and their stop"
@@ -560,8 +564,8 @@ func tick(preset: UInt8? = 0, age: TimeInterval = 0.4, gate: PartnerTouchBlockRe
 }
 check("tick: a live tap while awake buzzes", tick() == nil && tick(since: 3.1) == nil)
 check("tick: never asleep; not known buzzes, a double tap is his own hand", tick(sleep: .asleep) == "asleep" && tick(sleep: .unknown) == nil)
-check("tick: starts on preset 0, the way back from one that runs too long is the short one",
-      TapTick.firstPreset == 0 && TapTick.safePreset == 0 && TapTick.presets.contains(TapTick.firstPreset) && tick(preset: TapTick.firstPreset) == nil)
+check("tick: one loop, starts on preset 0 (0.76 s; preset 1 runs 8.4 s), the way back from one that runs too long is the short one",
+      TapTick.loops == 1 && TapTick.firstPreset == 0 && TapTick.safePreset == 0 && TapTick.presets.contains(TapTick.firstPreset) && tick(preset: TapTick.firstPreset) == nil)
 check("tick: alarm, nap, workout, download, off the wrist, no pulse and no link all hold it, with their name",
       [PartnerTouchBlockReason.alarmRinging, .napActive, .workoutActive, .historySyncing, .strapOffWrist, .missingOrStalePulse, .notStreaming].allSatisfy { tick(gate: $0) == $0.rawValue })
 check("tick: a tap the strap hands over again later never buzzes", tick(age: 9) == "late_tap" && tick(age: 7200) == "late_tap" && tick(age: -60) == "late_tap")
