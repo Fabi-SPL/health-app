@@ -42,8 +42,8 @@ final class AppModel {
 
     // the press. Times in seconds from her first touch
     struct Making {
-        var from: Date, done: [[Double]] = [], down: Double?
-        var still: Double?                // pictures only: time stands here
+        var from: Date, done: [[Double]] = [], down: Double? = nil
+        var still: Double? = nil          // pictures only: time stands here
         func time(_ d: Date) -> Double { still ?? d.timeIntervalSince(from) }
     }
     var making: Making?
