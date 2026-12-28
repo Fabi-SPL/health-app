@@ -39,7 +39,8 @@ final class LocationReporter: NSObject, ObservableObject, CLLocationManagerDeleg
 
     private let manager = CLLocationManager()
     private let fixManager = CLLocationManager()
-    private var monitor: CLMonitor?
+    /// iOS allows one open monitor per name, a second one takes the app down. Everybody waits for the same one.
+    private var monitor: Task<CLMonitor, Never>?
     private var session: CLServiceSession?
     private var moving = false
     private var listening = false
@@ -149,11 +150,9 @@ final class LocationReporter: NSObject, ObservableObject, CLLocationManagerDeleg
     }
 
     private func currentMonitor() async -> CLMonitor {
-        if let monitor { return monitor }
-        let m = await CLMonitor(Self.monitorName)
-        if let monitor { return monitor }
-        monitor = m
-        return m
+        let opening = monitor ?? Task { await CLMonitor(Self.monitorName) }
+        monitor = opening
+        return await opening.value
     }
 
     private func handle(_ event: CLMonitor.Event) {

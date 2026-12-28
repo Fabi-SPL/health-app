@@ -373,7 +373,8 @@ jobs:
             ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
             ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS=NO SWIFT_VERSION=5.0 \
             -skipPackagePluginValidation -skipMacroValidation \
-            > release.log 2>&1 || { grep -E "error:|fatal error" release.log | sort -u | head -40; tail -20 release.log; exit 1; }
+            > release.log 2>&1 || { grep -E "error:|fatal error" release.log | sort -u | head -40 || true; tail -20 release.log; echo "::error::Release build failed"; exit 1; }
+          echo "ok   Release build done"
           APP=$(find $RUNNER_TEMP/DDR/Build/Products/Release-iphonesimulator -maxdepth 1 -name "LucidHealth.app" | head -1)
           [ -n "$APP" ] || { echo "::error::no Release .app built"; exit 1; }
           xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
@@ -391,12 +392,28 @@ jobs:
                   t = now - 72000 + i
                   f.write(json.dumps({"endpoint": "realtime_health", "ts": t, "body": {"user_id": "00000000-0000-0000-0000-000000000000", "heart_rate": 60 + i % 40, "source": "whoop_ble", "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))}}) + "\n")
           PY
+          crash_report() {
+            sleep 15
+            for f in $(ls -t ~/Library/Logs/DiagnosticReports/*LucidHealth* 2>/dev/null | head -1); do
+              python3 - "$f" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1]).read().split("\n", 1)[1]
+          d = json.loads(raw)
+          print("crash", d.get("exception"), d.get("termination"), d.get("asi"))
+          img = d.get("usedImages", [])
+          for t in d.get("threads", []):
+              if t.get("triggered"):
+                  for fr in t["frames"][:30]:
+                      print("  ", img[fr["imageIndex"]].get("name"), fr.get("symbol", hex(fr["imageOffset"])))
+          PY
+            done
+          }
           for ROUND in 1 2; do
             xcrun simctl launch "$UDID" "$BUNDLE" > pid.txt
             PID=$(awk '{print $NF}' pid.txt)
             sleep 40
-            ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep "$BUNDLE" | awk '{print $1}' | head -1)
-            [ "$ALIVE" = "$PID" ] || { echo "::error::Release launch $ROUND did not survive 40 s (pid $PID, now ${ALIVE:-gone})"; exit 1; }
+            ALIVE=$(xcrun simctl spawn "$UDID" launchctl list | grep "$BUNDLE" | awk '{print $1}' | head -1 || true)
+            [ "$ALIVE" = "$PID" ] || { crash_report || true; echo "::error::Release launch $ROUND did not survive 40 s (pid $PID, now ${ALIVE:-gone})"; exit 1; }
             echo "ok   Release launch $ROUND alive after 40 s, $(ps -o rss= -p "$PID" | awk '{printf "%d MB", $1/1024}'), backlog $(wc -l < "$Q" | tr -d ' ') rows"
             xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
             sleep 2
