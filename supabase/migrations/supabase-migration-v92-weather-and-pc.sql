@@ -2,7 +2,7 @@
 --
 -- Two parallel streams of personal context layered onto health_metrics:
 --
--- 1. Weather: daily snapshot from Open-Meteo (Regensburg, location from
+-- 1. Weather: daily snapshot from Open-Meteo (home town, location from
 --    user_location). Lets us correlate temp/pressure/conditions with
 --    next-morning HRV/RHR/sleep.
 --
